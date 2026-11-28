@@ -1,19 +1,20 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   advanceAfterResponse,
-  buildDiagnosisResult,
-  buildVerifyEvidence,
   collectStudentSources,
   CONFIDENCE_THRESHOLD,
   finalizeDiagnosis,
-  parseDiagnoseContext,
-  parseDiagnoseEvent,
-  parseSubmission,
-  resolveDiagnoseSession,
   resolveOutcome,
   type LoopRunResult,
-  type ParsedSubmission,
+} from '../../../lib/diagnose/finalize.ts';
+import {
+  buildDiagnosisResult,
+  buildVerifyEvidence,
+  parseDiagnoseContext,
+  parseDiagnoseEvent,
+  resolveDiagnoseSession,
 } from '../../../lib/diagnose/runtime.ts';
+import { parseSubmission, type ParsedSubmission } from '../../../lib/diagnose/submission-parse.ts';
 import { createInitialContext } from '../../../lib/diagnose/state-machine.ts';
 import type { DiagnoseAttachment, DiagnoseContext, DiagnosisCompleteness } from '../../../lib/diagnose/types.ts';
 
