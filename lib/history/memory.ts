@@ -6,23 +6,17 @@
  * 空实现用于 IDB 不可用（隐私模式/禁用站点数据）时的整体降级：写入全部丢弃，读取恒为空。
  */
 import {
-  applyEviction,
-  collectAttachments,
-  collectImageSlots,
   dataUrlBytes,
   fillImage,
   mergeExpiredRefs,
   planEviction,
-  refreshMeta,
+  planSessionWrite,
   resolveGlobalAttachmentBudget,
-  resolveSessionAttachmentBudget,
-  stripImageBodies,
   toExpiredRefs,
   totalAttachmentBytes,
 } from './contract.ts';
-import { sanitizeExpiredRefs, sanitizeMessages } from './sanitize.ts';
 import { normalizeTitle } from './title.ts';
-import { UNTITLED_SESSION, parseBlobKey } from './types.ts';
+import { parseBlobKey } from './types.ts';
 import type {
   AttachmentRef,
   ExpiredImageRef,
@@ -137,46 +131,35 @@ export function createMemoryHistoryStorage(options: MemoryHistoryOptions = {}): 
     },
 
     async saveSession(meta: SessionMeta, record: SessionRecord) {
-      const messages = sanitizeMessages(record.messages);
       const previous = sessions.get(meta.id);
 
-      // 第一级：单会话预算，超了过期本会话最早的附件
-      const sessionBudget = resolveSessionAttachmentBudget();
-      const sessionAttachmentsAll = collectAttachments(meta.id, messages);
-      const expiredInSession = planEviction(sessionAttachmentsAll, sessionBudget);
-      let finalMessages = applyEviction(messages, expiredInSession);
-      const dropped: AttachmentRef[] = [...expiredInSession];
-
-      // 第二级：落库形态（图片本体进 blobs）
-      const blobs = new Map<string, string>();
-      for (const slot of collectImageSlots(meta.id, finalMessages)) {
-        const message = finalMessages[slot.msgIndex];
-        const body = message.images?.[slot.imgIndex];
-        if (body) blobs.set(slot.key, body);
-      }
-
-      // 配额耗尽：本次附件一律不入库、全部登记过期，文本照存（不阻断发送）
+      // 淘汰/标题/过期登记的编排统一走 contract.planSessionWrite，这里只做 IO。
+      // 配额耗尽（注入选项）：附件一律不入库、全部登记过期，文本照存（不阻断发送）——
+      // 按纯文本档重新计划一次，而非在计划结果上手工回滚
+      let plan = planSessionWrite({
+        meta,
+        record,
+        withAttachments: true,
+        previousMeta: previous?.meta ?? null,
+        now: now(),
+      });
       let writeFailed = false;
-      if (options.failAttachmentWrite && blobs.size > 0) {
+      if (options.failAttachmentWrite && plan.blobs.length > 0) {
         writeFailed = true;
-        dropped.push(...collectAttachments(meta.id, finalMessages));
-        finalMessages = applyEviction(finalMessages, dropped);
-        blobs.clear();
+        plan = planSessionWrite({
+          meta,
+          record,
+          withAttachments: false,
+          previousMeta: previous?.meta ?? null,
+          now: now(),
+        });
       }
 
-      // 标题：用户手改过的优先，自动派生值不得覆盖（§2.3）
-      const titleEdited = meta.titleEdited || previous?.meta.titleEdited === true;
-      const title =
-        previous?.meta.titleEdited && !meta.titleEdited
-          ? previous.meta.title
-          : normalizeTitle(meta.title) ?? UNTITLED_SESSION;
+      const blobs = new Map(plan.blobs.map((blob) => [blob.key, blob.body]));
       const stored: MemorySession = {
-        meta: refreshMeta({ ...meta, title, titleEdited }, finalMessages, now()),
-        messages: stripImageBodies(finalMessages),
-        expiredImages: sanitizeExpiredRefs(
-          mergeExpiredRefs(record.expiredImages ?? [], toExpiredRefs(dropped)),
-          finalMessages.length
-        ),
+        meta: plan.freshMeta,
+        messages: plan.storedRecord.messages,
+        expiredImages: plan.storedRecord.expiredImages,
         blobs,
       };
       sessions.set(meta.id, stored);

@@ -10,7 +10,17 @@ import {
   SESSION_ATTACHMENT_BUDGET_BYTES,
   makeBlobKey,
 } from './types.ts';
-import type { AttachmentRef, ExpiredImageRef, HistoryMessage, SessionMeta } from './types.ts';
+import type {
+  AttachmentRef,
+  ExpiredImageRef,
+  HistoryMessage,
+  SessionMeta,
+  SessionRecord,
+} from './types.ts';
+import { sanitizeExpiredRefs, sanitizeMessages } from './sanitize.ts';
+import { normalizeTitle } from './title.ts';
+import { UNTITLED_SESSION } from './types.ts';
+import { dataUrlByteLength } from '../util/base64.ts';
 
 /**
  * UTF-8 字节数（手写不依赖 TextEncoder：scripts/ 冒烟与 RSC 环境都能直接跑）。
@@ -32,14 +42,11 @@ export function utf8Bytes(text: string): number {
 }
 
 /**
- * dataURL 解码后的字节数：base64 每 4 字符对应 3 字节。
- * 只用于容量统计，允许近似——真实内存占用另有字符串本身的开销，误差在 1/4 以内。
+ * dataURL 解码后的字节数（实现收敛到 lib/util/base64 的精确式，原 ceil 近似已弃）。
+ * 只用于容量统计。
  */
 export function dataUrlBytes(dataUrl: string): number {
-  if (!dataUrl) return 0;
-  const comma = dataUrl.indexOf(',');
-  const payload = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
-  return Math.ceil((payload.length * 3) / 4);
+  return dataUrlByteLength(dataUrl);
 }
 
 /** 一条消息的文本字节数：正文 + 思维链 + 文本文件正文 */
@@ -268,5 +275,80 @@ export function trimExpiredRefs(refs: ExpiredImageRef[], keepLength: number): Ex
   if (refs.length === 0) return refs;
   if (keepLength <= 0) return [];
   return refs.filter((ref) => ref.msg < keepLength);
+}
+
+/** 待写入的附件本体（过期清空后仍非空的槽位） */
+export interface PlannedBlob {
+  key: string;
+  body: string;
+  bytes: number;
+}
+
+export interface SessionWritePlanInput {
+  meta: SessionMeta;
+  record: Pick<SessionRecord, 'messages' | 'expiredImages'>;
+  /** false：本次不写附件本体，全部附件登记过期（配额失败 / 纯文本档） */
+  withAttachments: boolean;
+  /** 写入前读到的旧会话头（标题保护判据）；无则按全新会话处理 */
+  previousMeta?: SessionMeta | null;
+  now: number;
+}
+
+export interface SessionWritePlan {
+  /** 完成两级淘汰后的消息（仍带图片本体，供实现写 blobs） */
+  finalMessages: HistoryMessage[];
+  blobs: PlannedBlob[];
+  dropped: AttachmentRef[];
+  freshMeta: SessionMeta;
+  /** 落库形态：消息体已置空图片槽、过期坐标已合并登记 */
+  storedRecord: SessionRecord;
+}
+
+/**
+ * 写库前的统一编排（doc/chat-history.md §3）：单会话预算淘汰、附件拆分或全弃、
+ * 标题保护（titleEdited）、过期登记与落库形态。此前这段在 indexeddb.writeSession 与
+ * memory.saveSession 各逐字一份，改标题保护规则必须同步两处，正是本契约层该收拢的东西；
+ * 下沉后两个存储实现只保留 IO。
+ */
+export function planSessionWrite(input: SessionWritePlanInput): SessionWritePlan {
+  const { meta, record, withAttachments, previousMeta, now } = input;
+  const messages = sanitizeMessages(record.messages);
+
+  // 第一级：单会话预算，超了过期本会话最早的附件
+  const expiredInSession = planEviction(
+    collectAttachments(meta.id, messages),
+    resolveSessionAttachmentBudget()
+  );
+  let finalMessages = applyEviction(messages, expiredInSession);
+  const dropped: AttachmentRef[] = [...expiredInSession];
+
+  // 第二级：拆分附件本体；不写附件时本次附件一律不入库并全部登记过期（文本照存）
+  const blobs: PlannedBlob[] = [];
+  if (withAttachments) {
+    for (const slot of collectImageSlots(meta.id, finalMessages)) {
+      const body = finalMessages[slot.msgIndex].images?.[slot.imgIndex];
+      if (body) blobs.push({ key: slot.key, body, bytes: dataUrlBytes(body) });
+    }
+  } else {
+    dropped.push(...collectAttachments(meta.id, finalMessages));
+    finalMessages = applyEviction(finalMessages, dropped);
+  }
+
+  // 标题：用户手改过的优先，自动派生值不得覆盖（§2.3）
+  const titleEdited = meta.titleEdited === true || previousMeta?.titleEdited === true;
+  const title =
+    previousMeta?.titleEdited && meta.titleEdited !== true
+      ? previousMeta.title
+      : normalizeTitle(meta.title) ?? UNTITLED_SESSION;
+  const freshMeta = refreshMeta({ ...meta, title, titleEdited }, finalMessages, now);
+  const storedRecord: SessionRecord = {
+    id: meta.id,
+    messages: stripImageBodies(finalMessages),
+    expiredImages: sanitizeExpiredRefs(
+      mergeExpiredRefs(record.expiredImages ?? [], toExpiredRefs(dropped)),
+      finalMessages.length
+    ),
+  };
+  return { finalMessages, blobs, dropped, freshMeta, storedRecord };
 }
 
