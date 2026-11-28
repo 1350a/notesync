@@ -65,15 +65,29 @@ describe('redactTraceForExport', () => {
   });
 });
 
-describe('buildTraceExportPayload', () => {
-  it('产出合法 JSON，且不含内部字段名', () => {
+describe('buildTraceExportPayload（jsonl 逐行格式）', () => {
+  it('每行一条合法 JSON trace，且不含内部字段名', () => {
     const payload = buildTraceExportPayload([makeTrace()]);
-    expect(() => JSON.parse(payload) as unknown).not.toThrow();
+    // 单条：整包即一行合法 JSON
+    const parsed = JSON.parse(payload) as { route?: string };
+    expect(parsed.route).toBe('/api/chat');
+    expect(payload.split('\n')).toHaveLength(1);
     expect(payload).not.toContain('completeness');
     expect(payload).toContain('x²');
   });
 
-  it('空列表产出空数组，不抛错', () => {
-    expect(JSON.parse(buildTraceExportPayload([])) as unknown).toEqual([]);
+  it('多条 trace 逐行排布（jsonl：每行独立可解析）', () => {
+    const a = makeTrace();
+    const b = makeTrace();
+    b.route = '/api/diagnose-paper';
+    const payload = buildTraceExportPayload([a, b]);
+    const lines = payload.split('\n');
+    expect(lines).toHaveLength(2);
+    const second = JSON.parse(lines[1] ?? '') as { route?: string };
+    expect(second.route).toBe('/api/diagnose-paper');
+  });
+
+  it('空列表产出空串（jsonl 无行），不抛错', () => {
+    expect(buildTraceExportPayload([])).toBe('');
   });
 });
