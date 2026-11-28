@@ -1,13 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
-  buildGroupDiagnosePrompt,
-  buildSplitPrompt,
   classifyQuestions,
-  parseJsonLoose,
   parseSplitResult,
   parseSplitResultDetailed,
   type PaperQuestion,
 } from '../../../lib/diagnose/paper.ts';
+import {
+  buildGroupDiagnosePrompt,
+  buildSplitPrompt,
+} from '../../../lib/diagnose/prompts.ts';
+import { parseJsonLoose } from '../../../lib/util/json.ts';
 
 describe('parseJsonLoose / parseSplitResult（切题解析）', () => {
   it('剥围栏与前后缀后解析', () => {

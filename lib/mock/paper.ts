@@ -11,7 +11,8 @@ import {
   classifyQuestions,
   type PaperQuestion,
 } from '@/lib/diagnose/paper';
-import { buildDiagnosisResult, parseSubmission } from '@/lib/diagnose/runtime';
+import { buildDiagnosisResult } from '@/lib/diagnose/runtime';
+import { parseSubmission } from '@/lib/diagnose/submission-parse';
 import { encoder, sse } from '@/lib/sse';
 
 /** 把固定剧本写进流：步骤、分组诊断、汇总与 done 全部按真实链路的 SSE 契约下发 */

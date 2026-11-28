@@ -8,7 +8,7 @@
  * 降级语义（§5.2）：切题失败不静默继续——提示改用手动分题或单题模式，宁可少做不可错做。
  */
 import type { ErrorCode } from './error-causes.ts';
-import type { DiagnosisResult } from './types.ts';
+import { parseJsonLoose } from '../util/json.ts';
 
 /** 切题产物：一道题的最小表示 */
 export interface PaperQuestion {
@@ -20,22 +20,6 @@ export interface PaperQuestion {
   answer?: string;
   /** 题型（选择/填空/解答…，仅透传展示） */
   type?: string;
-}
-
-/** 宽松 JSON 解析：剥 markdown 围栏、截取首尾花括号（模型输出常带围栏或前后缀） */
-export function parseJsonLoose(raw: string): unknown | null {
-  const stripped = raw.replace(/```(?:json)?/gi, '').trim();
-  const start = stripped.search(/[[{]/);
-  if (start < 0) return null;
-  const openChar = stripped[start];
-  const closeChar = openChar === '[' ? ']' : '}';
-  const end = stripped.lastIndexOf(closeChar);
-  if (end <= start) return null;
-  try {
-    return JSON.parse(stripped.slice(start, end + 1));
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -146,62 +130,4 @@ export function classifyQuestions(questions: PaperQuestion[]): Array<{ code: Err
     groups.set(code, bucket);
   }
   return [...groups.entries()].map(([code, groupQuestions]) => ({ code, questions: groupQuestions }));
-}
-
-/**
- * ① 切题提示词：要求只输出 `{"questions":[...]}` 对象（低任务密度，题干保真、不解题）。
- * 顶层必须是对象——切题调用带 `response_format=json_object`，要求顶层为数组的提示词
- * 与之冲突，模型会折中输出 `{"questions":[...]}` 之类外壳，旧版又只认裸数组 → 恒判 not_array。
- */
-export function buildSplitPrompt(): string {
-  return [
-    '你是试卷切题器。从材料中把每一道题切分出来，只输出一个 JSON 对象，格式为：',
-    '{"questions":[{"number":"题号","stem":"题干原文（含小问，保真转写）","answer":"学生作答（有则转写，无则省略）","type":"题型"}]}',
-    'questions 是题目数组，材料里的每一道题都要切出，不要遗漏小题；不要输出 JSON 之外的任何内容。',
-    '不要解题、不要批改；材料里没有学生作答的题省略 answer 字段。',
-  ].join('\n');
-}
-
-/** ③ 共享诊断提示词：同组只诊断一次，产出与单题 submit_diagnosis 相同结构的 JSON */
-export function buildGroupDiagnosePrompt(input: {
-  code: ErrorCode | 'general';
-  representative: PaperQuestion;
-  members: PaperQuestion[];
-  hasStudentAnswer: boolean;
-}): string {
-  const memberList = input.members.map((q) => `- ${q.number}：${q.stem}`).join('\n');
-  return [
-    `你是错因诊断器。以下 ${input.members.length} 道题被预分组为同一类错因（组别：${input.code}），`,
-    '请以代表题为主做一次错因归因，结论适用于全组。',
-    '',
-    `代表题 ${input.representative.number}：${input.representative.stem}`,
-    input.representative.answer ? `学生作答：${input.representative.answer}` : '（无学生作答）',
-    '',
-    '同组题目：',
-    memberList,
-    '',
-    '只输出一个 JSON 对象，字段：',
-    '{ "level":"L1|L2", "knowledgePoints":["考点，1~3条"],',
-    '  "errorCause":{"code":"错因code","confidence":0~1} 或 null（L1 时为 null）,',
-    '  "secondaryErrorCause":同上 或省略, "notes":"备注 或省略" }',
-    input.hasStudentAnswer
-      ? '有学生作答：输出 L2 归因；正文须锚定作答内容（JSON 内 notes 简述引用了什么）。'
-      : '无学生作答：输出 L1 题目画像（errorCause 为 null），不硬编错因。',
-    '错因 code 只能取自：misread/pure_guess/calc_error/transcribe/concept_confuse/formula_misuse/hidden_cond/case_miss/step_jump/modeling_error/boundary_error/graph_misread/unit_error/answer_off_target。',
-    '不要输出完整解题过程；不要输出 JSON 以外的任何内容。',
-  ].join('\n');
-}
-
-/** ④ 汇总提示词：逐题引用共享结论 + 全局统计（一次调用） */
-export function buildSummaryPrompt(conclusions: Array<{ code: ErrorCode | 'general'; result: DiagnosisResult; members: PaperQuestion[] }>): string {
-  const lines = conclusions.flatMap((conclusion) =>
-    conclusion.members.map((q) => `- ${q.number}（组别 ${conclusion.code}）：主错因 ${conclusion.result.errorCause?.code ?? '无（L1 画像）'}，考点 ${conclusion.result.knowledgePoints.join('、') || '未给出'}`),
-  );
-  return [
-    '你是诊断汇总器。以下是一次整卷诊断中每题的结论（同类题共享一次诊断），',
-    '输出一份 Markdown 汇总：先给全局统计（各错因几题、最集中的问题），再逐题一行引用结论，',
-    '最后给三条最优先的改进建议。不要重新解题，不要输出超过 400 字。',
-    '',
-    ...lines,
-  ].join('\n');
 }
