@@ -84,8 +84,29 @@ function idbRebuild(
   });
 }
 
+/** 批量 upsert（不触碰 meta）：编程式知识卡写入与种子补齐共用 */
+function idbPutChunks(db: IDBDatabase, records: StoredChunk[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(CHUNK_STORE, "readwrite");
+    for (const record of records) {
+      tx.objectStore(CHUNK_STORE).put(record);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("IndexedDB 写入失败"));
+    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB 事务中止"));
+  });
+}
+
 let indexPromise: Promise<void> | null = null;
 let cachedChunks: StoredChunk[] | null = null;
+
+/** 种子卡 id 集合：用户卡判定（list/remove）与种子补齐都以它为准 */
+const SEED_IDS = new Set(SEED_KNOWLEDGE.map((c) => c.id));
+
+/** 嵌入文本构成（与旧服务端 RAG 保持一致：标题+正文+标签一并参与嵌入） */
+function chunkText(chunk: KnowledgeChunk): string {
+  return `${chunk.title}。${chunk.content}。${chunk.tags.join("，")}`;
+}
 
 /** 惰性构建/校验索引；失败后清空单例允许下次调用重试 */
 async function buildIfStale(): Promise<void> {
@@ -94,22 +115,21 @@ async function buildIfStale(): Promise<void> {
     idbGet<EmbeddingMeta>(db, META_STORE, META_KEY),
     idbGetAll<StoredChunk>(db, CHUNK_STORE),
   ]);
-  const needRebuild =
-    !meta ||
-    meta.model !== EMBEDDING_MODEL_ID ||
-    stored.length !== SEED_KNOWLEDGE.length;
-  if (!needRebuild) {
+  if (meta && meta.model === EMBEDDING_MODEL_ID && stored.length > 0) {
+    // 索引健康：只补缺失的种子卡（用户卡已在库）。不再按「库存数 === 种子数」
+    // 判定重建——那会把编程式添加的用户卡冲掉（doc/browser-local-inference.md §5.5）
     cachedChunks = stored;
+    await ensureSeedCards(db, stored);
     return;
   }
-  // 文本构成与旧服务端 RAG 保持一致：标题+正文+标签一并参与嵌入
-  const texts = SEED_KNOWLEDGE.map(
-    (c) => `${c.title}。${c.content}。${c.tags.join("，")}`,
-  );
-  const vectors = await embedTexts(texts);
+  // 全量重建（首跑 / 换嵌入模型）：种子卡与已有用户卡一并重嵌——同库同向量空间，
+  // 换模型后旧向量全部失效，用户卡也要换算，不能只重嵌种子（否则用户卡静默失联）
+  const userCards = stored.filter((s) => !SEED_IDS.has(s.chunkId)).map((s) => s.chunk);
+  const cards = [...SEED_KNOWLEDGE, ...userCards];
+  const vectors = await embedTexts(cards.map(chunkText));
   const first = vectors[0];
   if (!first) throw new Error("嵌入结果为空，无法构建索引");
-  const records: StoredChunk[] = SEED_KNOWLEDGE.map((chunk, i) => {
+  const records: StoredChunk[] = cards.map((chunk, i) => {
     const vector = vectors[i];
     if (!vector) throw new Error(`嵌入结果缺失：${chunk.id}`);
     return { chunkId: chunk.id, vector, chunk };
@@ -119,6 +139,25 @@ async function buildIfStale(): Promise<void> {
     dim: first.length,
   });
   cachedChunks = records;
+}
+
+/** 索引健康时补齐缺失的种子卡（按 id 判定，upsert 语义，不动用户卡） */
+async function ensureSeedCards(db: IDBDatabase, stored: StoredChunk[]): Promise<void> {
+  const present = new Set(stored.map((s) => s.chunkId));
+  const missing = SEED_KNOWLEDGE.filter((c) => !present.has(c.id));
+  if (missing.length === 0) return;
+  const vectors = await embedTexts(missing.map(chunkText));
+  const records: StoredChunk[] = [];
+  for (let i = 0; i < missing.length; i++) {
+    const chunk = missing[i]!;
+    const vector = vectors[i];
+    if (!vector) throw new Error(`嵌入结果缺失：${chunk.id}`);
+    records.push({ chunkId: chunk.id, vector, chunk });
+  }
+  await idbPutChunks(db, records);
+  const byId = new Map((cachedChunks ?? stored).map((s) => [s.chunkId, s]));
+  for (const record of records) byId.set(record.chunkId, record);
+  cachedChunks = [...byId.values()];
 }
 
 function ensureIndex(): Promise<void> {
@@ -155,4 +194,132 @@ export async function searchKnowledge(
     chunks.map((s) => s.vector),
     options,
   );
+}
+
+// ---------------------------------------------------------------------------
+// 编程式知识卡接入（doc/browser-local-inference.md §5.5，仅代码入口不设 UI）
+// ---------------------------------------------------------------------------
+
+export type KnowledgeCardValidation =
+  | { ok: true; chunk: KnowledgeChunk }
+  | { ok: false; id: string; reason: string };
+
+/** 校验一张外部知识卡：逐字段判型，不合法返回原因（不抛错，不污染索引） */
+export function validateKnowledgeCard(raw: unknown): KnowledgeCardValidation {
+  const record = asRecordOrNull(raw);
+  if (!record) return { ok: false, id: "", reason: "知识卡不是对象" };
+  const id = typeof record.id === "string" ? record.id.trim() : "";
+  if (!id) return { ok: false, id: "", reason: "id 缺失" };
+  const title = typeof record.title === "string" ? record.title.trim() : "";
+  if (!title) return { ok: false, id, reason: "title 缺失" };
+  const content = typeof record.content === "string" ? record.content.trim() : "";
+  if (!content) return { ok: false, id, reason: "content 缺失" };
+  if (record.kind !== "knowledge" && record.kind !== "mistake") {
+    return { ok: false, id, reason: "kind 必须是 knowledge 或 mistake" };
+  }
+  const subject = typeof record.subject === "string" ? record.subject.trim() : "";
+  if (!subject) return { ok: false, id, reason: "subject 缺失" };
+  if (!Array.isArray(record.tags) || record.tags.some((t) => typeof t !== "string")) {
+    return { ok: false, id, reason: "tags 必须是字符串数组" };
+  }
+  const chunk: KnowledgeChunk = {
+    id,
+    title,
+    kind: record.kind,
+    subject,
+    content,
+    tags: record.tags as string[],
+  };
+  if (typeof record.source === "string" && record.source.trim()) {
+    chunk.source = record.source.trim();
+  }
+  return { ok: true, chunk };
+}
+
+export interface AddKnowledgeResult {
+  /** 成功写入（含同 id 覆盖）的张数 */
+  added: number;
+  /** 未通过校验或嵌入缺失的卡与原因 */
+  skipped: Array<{ id: string; reason: string }>;
+}
+
+/**
+ * 编程式添加知识卡：校验 → 嵌入 → upsert 进 chunks store（同 id 覆盖）。
+ * 调用方需持有本地引擎租约（acquireLocalEngine，与检索同口径）；
+ * 嵌入失败抛错由调用方处置。UI 不设入口（诚实接线，§5.5）。
+ */
+export async function addKnowledgeCards(rawCards: unknown[]): Promise<AddKnowledgeResult> {
+  if (typeof indexedDB === "undefined") {
+    throw new Error("本地检索仅能在浏览器环境运行");
+  }
+  const skipped: AddKnowledgeResult["skipped"] = [];
+  const valid: KnowledgeChunk[] = [];
+  for (const raw of rawCards) {
+    const validated = validateKnowledgeCard(raw);
+    if (validated.ok) {
+      valid.push(validated.chunk);
+    } else {
+      skipped.push({ id: validated.id, reason: validated.reason });
+    }
+  }
+  if (valid.length === 0) return { added: 0, skipped };
+
+  await ensureIndex();
+  const db = await openDb();
+  const vectors = await embedTexts(valid.map(chunkText));
+  const records: StoredChunk[] = [];
+  for (let i = 0; i < valid.length; i++) {
+    const chunk = valid[i]!;
+    const vector = vectors[i];
+    if (!vector) {
+      skipped.push({ id: chunk.id, reason: "嵌入结果缺失" });
+      continue;
+    }
+    records.push({ chunkId: chunk.id, vector, chunk });
+  }
+  if (records.length > 0) {
+    await idbPutChunks(db, records);
+    // 同步内存缓存（同 id 覆盖写），让本次写入对随后的检索立即可见
+    const cache = cachedChunks ?? (await idbGetAll<StoredChunk>(db, CHUNK_STORE));
+    const byId = new Map(cache.map((s) => [s.chunkId, s]));
+    for (const record of records) byId.set(record.chunkId, record);
+    cachedChunks = [...byId.values()];
+  }
+  return { added: records.length, skipped };
+}
+
+/** 列出非种子卡（编程式写入的用户卡；种子卡为只读基线不在此列） */
+export async function listUserKnowledgeCards(): Promise<KnowledgeChunk[]> {
+  if (typeof indexedDB === "undefined") {
+    throw new Error("本地检索仅能在浏览器环境运行");
+  }
+  await ensureIndex();
+  const stored = cachedChunks ?? (await idbGetAll<StoredChunk>(await openDb(), CHUNK_STORE));
+  return stored.filter((s) => !SEED_IDS.has(s.chunkId)).map((s) => s.chunk);
+}
+
+/** 删除一张非种子卡；种子卡是只读基线，对其返回 false。返回 true 表示已删除 */
+export async function removeKnowledgeCard(id: string): Promise<boolean> {
+  if (SEED_IDS.has(id)) return false;
+  if (typeof indexedDB === "undefined") {
+    throw new Error("本地检索仅能在浏览器环境运行");
+  }
+  await ensureIndex();
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(CHUNK_STORE, "readwrite");
+    tx.objectStore(CHUNK_STORE).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("IndexedDB 删除失败"));
+    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB 事务中止"));
+  });
+  cachedChunks = (cachedChunks ?? []).filter((s) => s.chunkId !== id);
+  return true;
+}
+
+/** 取自有字段对象（排除 null 与数组；local 模块内不引 history 原语，独立实现） */
+function asRecordOrNull(raw: unknown): Record<string, unknown> | null {
+  return raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : null;
 }
