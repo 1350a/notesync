@@ -18,6 +18,7 @@ import type {
   ExtractedToolCalls,
   ToolDefinition,
   ToolInvocation,
+  ToolLoopEvent,
 } from '../types.ts';
 import type { ToolAdapter } from './types.ts';
 
@@ -39,11 +40,9 @@ export class NativeAdapter implements ToolAdapter {
     };
   }
 
-  async processStream(
-    stream: AsyncGenerator<StreamDelta>,
-    onContent: (delta: string) => void,
-    onReasoning: (delta: string) => void
-  ): Promise<ExtractedToolCalls> {
+  async *processStream(
+    stream: AsyncGenerator<StreamDelta>
+  ): AsyncGenerator<ToolLoopEvent, ExtractedToolCalls> {
     let rawContent = '';
     let rawReasoning = '';
     let rawFinishReason: string | undefined;
@@ -56,11 +55,11 @@ export class NativeAdapter implements ToolAdapter {
       }
       if (delta.content) {
         rawContent += delta.content;
-        onContent(delta.content);
+        yield { type: 'content', delta: delta.content };
       }
       if (delta.reasoning) {
         rawReasoning += delta.reasoning;
-        onReasoning(delta.reasoning);
+        yield { type: 'reasoning', delta: delta.reasoning };
       }
       if (delta.toolCall) {
         const tc = delta.toolCall;

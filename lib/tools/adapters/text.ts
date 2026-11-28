@@ -12,6 +12,7 @@ import type {
   ExtractedToolCalls,
   ToolDefinition,
   ToolInvocation,
+  ToolLoopEvent,
 } from '../types.ts';
 import type { ToolAdapter } from './types.ts';
 
@@ -51,11 +52,9 @@ export class TextAdapter implements ToolAdapter {
     return { model, messages: nextMessages, user };
   }
 
-  async processStream(
-    stream: AsyncGenerator<StreamDelta>,
-    onContent: (delta: string) => void,
-    onReasoning: (delta: string) => void
-  ): Promise<ExtractedToolCalls> {
+  async *processStream(
+    stream: AsyncGenerator<StreamDelta>
+  ): AsyncGenerator<ToolLoopEvent, ExtractedToolCalls> {
     let rawContent = '';
     let buffer = '';
     let isBuffering = false;
@@ -63,7 +62,7 @@ export class TextAdapter implements ToolAdapter {
 
     for await (const delta of stream) {
       if (delta.reasoning) {
-        onReasoning(delta.reasoning);
+        yield { type: 'reasoning', delta: delta.reasoning };
       }
       if (!delta.content) continue;
 
@@ -83,14 +82,14 @@ export class TextAdapter implements ToolAdapter {
           // 正常文本，将之前的 buffer 吐出
           isBuffering = false;
           decided = true;
-          onContent(buffer);
+          yield { type: 'content', delta: buffer };
           buffer = '';
         }
       } else {
         if (isBuffering) {
           buffer += text;
         } else {
-          onContent(text);
+          yield { type: 'content', delta: text };
         }
       }
     }
@@ -111,7 +110,7 @@ export class TextAdapter implements ToolAdapter {
       }
     } else if (!decided && buffer.trim()) {
       // 流太短，没来得及判定就结束了，直接透传
-      onContent(buffer);
+      yield { type: 'content', delta: buffer };
     }
 
     return { calls, raw: rawContent, parseError };

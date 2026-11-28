@@ -3,10 +3,11 @@
  *
  * 职责：
  * 1. 使用 adapter 构建请求。
- * 2. 调用 Provider 获取流，并通过 adapter.processStream 解析。
+ * 2. 调用 Provider 获取流，并通过 adapter.processStream 解析（AsyncGenerator 契约：
+ *    事件经 yield 透传、解析结果经 generator 返回值带出）。
  * 3. 如果包含工具调用，执行工具并回填历史，开始下一轮。
  * 4. 如果包含 ask_user 工具，触发中断并退出。
- * 5. 解析失败（parseError）时重试 1 次，仍失败把原始输出视为普通回答
+ * 5. 解析失败（parseError）时重试 1 次（不消耗轮数），仍失败把原始输出视为普通回答
  *    （doc/tool-protocol.md §5.3）。
  * 6. 达到最大轮数仍未结束：追加 system 提示后做一次不带 tools 的收敛请求，
  *    finishReason 仍为 'max_rounds'（doc/tool-protocol.md §8.3）。
@@ -20,47 +21,6 @@ import type { ToolAdapter } from './adapters/types.ts';
 import { invokeTool } from './invoke.ts';
 import type { ExtractedToolCalls, ToolDefinition, ToolInvocation, ToolLoopEvent } from './types.ts';
 
-/** 极简异步队列：桥接回调式流处理和 Generator 产出 */
-class AsyncQueue<T> {
-  private queue: T[] = [];
-  private resolvers: ((value: IteratorResult<T>) => void)[] = [];
-  private done = false;
-
-  push(item: T) {
-    if (this.resolvers.length > 0) {
-      const resolve = this.resolvers.shift()!;
-      resolve({ value: item, done: false });
-    } else {
-      this.queue.push(item);
-    }
-  }
-
-  complete() {
-    this.done = true;
-    for (const resolve of this.resolvers) {
-      resolve({ value: undefined as unknown as T, done: true });
-    }
-    this.resolvers = [];
-  }
-
-  async *consume(): AsyncGenerator<T> {
-    while (true) {
-      if (this.queue.length > 0) {
-        yield this.queue.shift()!;
-      } else if (this.done) {
-        break;
-      } else {
-        // 等待新事件时保留 done 标记，结束信号只用于跳出循环，不得作为事件值下发
-        const next = await new Promise<IteratorResult<T>>((resolve) => {
-          this.resolvers.push(resolve);
-        });
-        if (next.done) break;
-        yield next.value;
-      }
-    }
-  }
-}
-
 /** 工具循环最大轮数默认值（环境变量 `TOOL_MAX_ROUNDS` 缺失或非法时回落，doc/help-about-.env.md §4.2） */
 export const DEFAULT_TOOL_MAX_ROUNDS = 5;
 
@@ -72,6 +32,19 @@ export const DEFAULT_TOOL_MAX_ROUNDS = 5;
  */
 export function resolveToolMaxRounds(): number {
   return resolveNonNegativeInt('TOOL_MAX_ROUNDS', DEFAULT_TOOL_MAX_ROUNDS);
+}
+
+/** 上游拦截事件（三条触发路径共用一份构造：输入 400 / finish_reason 异常 / 拒绝性文本） */
+function blockedEvent(
+  signal: 'upstream_400' | 'finish_reason' | 'content',
+  extra?: { finishReason?: string; refusal?: string }
+): ToolLoopEvent {
+  return { type: 'blocked', signal, ...(extra?.finishReason ? { finishReason: extra.finishReason } : {}), ...(extra?.refusal ? { refusal: extra.refusal } : {}) };
+}
+
+/** 上游/解析失败事件（模型请求失败与解析兜底共用一份构造） */
+function errorEvent(code: 'provider_error' | 'parse_error', message: string): ToolLoopEvent {
+  return { type: 'error', code, message };
 }
 
 export interface RunToolLoopOptions {
@@ -105,7 +78,8 @@ function withBudget(req: import('@/lib/provider/types.ts').CompleteOptions, maxT
 export async function* runToolLoop(options: RunToolLoopOptions): AsyncGenerator<ToolLoopEvent> {
   const { model, provider, adapter, tools, signal, blockedDetector, user, thinking, maxTokens } =
     options;
-  const maxRounds = options.maxRounds ?? 3;
+  // 直跑（smoke/测试）缺省与 resolveToolMaxRounds 的回落值同源，避免两个默认口径
+  const maxRounds = options.maxRounds ?? DEFAULT_TOOL_MAX_ROUNDS;
   const currentMessages = [...options.messages];
 
   let usedRounds = 0;
@@ -113,7 +87,8 @@ export async function* runToolLoop(options: RunToolLoopOptions): AsyncGenerator<
   // exhausted：while 因轮数耗尽退出（而非自然 stop）才触发收敛请求；
   // 单独用标志而不是比较 usedRounds，否则最后一轮自然 stop 也会被误标为 max_rounds
   let exhausted = false;
-  let parseRetried = false; // 解析失败重试全程最多 1 次
+  // 解析失败重试预算：全程最多 1 次，且不消耗轮数（重试轮 usedRounds-- 回到同一轮）
+  let parseRetryBudget = 1;
   // 上游 token 用量：跨轮取「最后一次出现的为准」（多轮工具调用时即末轮总量）。
   // 上游不返回 usage 时保持 undefined，交由调用方标记「上游未提供」而不是按 0 记账。
   let usage: TokenUsage | undefined;
@@ -123,84 +98,54 @@ export async function* runToolLoop(options: RunToolLoopOptions): AsyncGenerator<
     const req = withBudget(adapter.buildRequest(model, currentMessages, tools, user, thinking), maxTokens);
     req.signal = signal;
 
-    const queue = new AsyncQueue<ToolLoopEvent>();
-
     // 本轮拒答说明（DeepSeek delta.refusal，safety-protocol §3.2）：随最后一个 chunk 下发，
     // 与 usage 同款旁路捕获（适配器公共签名不动）。逐轮声明而非跨轮累积——refusal 只对
     // 终止轮的拦截有证据意义，旧轮残留挂到新轮的 blocked 上会造成错误归因。
     let roundRefusal: string | undefined;
 
-    // 将返回值直接从 Promise 中抛出，避免外部变量在闭包中赋值导致 TS 类型收窄为 never
-    const processPromise = (async (): Promise<ExtractedToolCalls> => {
-      try {
-        if (!provider.streamDetailed) {
-          throw new Error('当前 Provider 不支持流式输出，无法使用工具调用');
-        }
-        const rawStream = provider.streamDetailed(req);
-        // 用量旁路捕获：适配器只认 content / reasoning / toolCall，usage 由这里吃掉，
-        // 避免改动 native / text 两个适配器的公共签名
-        const stream: AsyncGenerator<StreamDelta> = (async function* () {
-          for await (const delta of rawStream) {
-            if (delta.usage) usage = delta.usage;
-            if (delta.refusal) roundRefusal = delta.refusal;
-            yield delta;
-          }
-        })();
-        return await adapter.processStream(
-          stream,
-          (c) => queue.push({ type: 'content', delta: c }),
-          (r) => queue.push({ type: 'reasoning', delta: r })
-        );
-      } finally {
-        queue.complete();
-      }
-    })();
-
-    // 消费队列中的内容，保持流式输出
-    for await (const event of queue.consume()) {
-      yield event;
-    }
-
     let callsData: ExtractedToolCalls;
     try {
-      callsData = await processPromise;
+      if (!provider.streamDetailed) {
+        throw new Error('当前 Provider 不支持流式输出，无法使用工具调用');
+      }
+      const rawStream = provider.streamDetailed(req);
+      // 用量旁路捕获：适配器只认 content / reasoning / toolCall，usage / refusal 由这里吃掉，
+      // 避免改动 native / text 两个适配器的公共签名
+      const stream: AsyncGenerator<StreamDelta> = (async function* () {
+        for await (const delta of rawStream) {
+          if (delta.usage) usage = delta.usage;
+          if (delta.refusal) roundRefusal = delta.refusal;
+          yield delta;
+        }
+      })();
+      callsData = yield* adapter.processStream(stream);
     } catch (err) {
       // DeepSeek 输入未过审（400 Content Exists Risk，safety-protocol §3.2）：归一为拦截
       // 而非普通报错——重试只会被再拦一次（§2 不可重试），且被拒输入不该走解析重试链路
       if (err instanceof UpstreamContentBlockedError) {
-        yield {
-          type: 'blocked',
-          signal: 'upstream_400',
-          ...(roundRefusal ? { refusal: roundRefusal } : {}),
-        };
+        yield blockedEvent('upstream_400', { refusal: roundRefusal });
         return;
       }
-      yield {
-        type: 'error',
-        code: 'provider_error',
-        message: err instanceof Error ? err.message : String(err),
-      };
+      yield errorEvent('provider_error', err instanceof Error ? err.message : String(err));
       return;
     }
 
     // 拦截检测（两条路径任一命中）：先于 parseError——被拒内容不该参与解析重试，
     // 且本轮 assistant 消息不回填历史（§3.1：丢弃，而不是照常 appendResults）
     if (blockedDetector?.({ text: callsData.raw, finishReason: callsData.finishReason })) {
-      yield {
-        type: 'blocked',
-        signal: callsData.finishReason ? 'finish_reason' : 'content',
+      yield blockedEvent(callsData.finishReason ? 'finish_reason' : 'content', {
         finishReason: callsData.finishReason,
-        ...(roundRefusal ? { refusal: roundRefusal } : {}),
-      };
+        refusal: roundRefusal,
+      });
       return;
     }
 
     if (callsData.parseError) {
       // §8.3 兜底：重试 1 次（不消耗轮数）；仍失败把原始输出视为普通回答。
       // raw 为空（如 native 参数 JSON 损坏且无正文）则如实报 parse_error，避免静默空回复。
-      if (!parseRetried) {
-        parseRetried = true;
-        usedRounds--;
+      if (parseRetryBudget > 0) {
+        parseRetryBudget--;
+        usedRounds--; // 回到同一轮：重试不消耗轮数
         continue;
       }
       if (callsData.raw.trim()) {
@@ -209,7 +154,7 @@ export async function* runToolLoop(options: RunToolLoopOptions): AsyncGenerator<
         exhausted = false;
         break;
       }
-      yield { type: 'error', code: 'parse_error', message: callsData.parseError };
+      yield errorEvent('parse_error', callsData.parseError);
       return;
     }
 
@@ -230,7 +175,8 @@ export async function* runToolLoop(options: RunToolLoopOptions): AsyncGenerator<
       const result = await invokeTool({
         name: call.name,
         args: call.arguments,
-        ctx: { signal, timeoutMs: 15000 },
+        // timeoutMs 缺省走 invoke 的 DEFAULT_TIMEOUT_MS（与原显式 15000 同值，一处定义）
+        ctx: { signal },
         // 传入本轮工具集：承接 submit_diagnosis 等逐请求工厂件（不在注册表中）
         defs: tools,
       });
@@ -295,26 +241,20 @@ export async function* runToolLoop(options: RunToolLoopOptions): AsyncGenerator<
       }
       // 收敛请求同样过拦截检测：命中即终止，不发 done
       if (blockedDetector?.({ text: convergeText, finishReason: convergeFinish })) {
-        yield {
-          type: 'blocked',
-          signal: convergeFinish ? 'finish_reason' : 'content',
+        yield blockedEvent(convergeFinish ? 'finish_reason' : 'content', {
           finishReason: convergeFinish,
-          ...(convergeRefusal ? { refusal: convergeRefusal } : {}),
-        };
+          refusal: convergeRefusal,
+        });
         return;
       }
     } catch (err) {
       // 输入未过审（§3.2）同样按拦截归一：收敛请求的历史里可能带 tool_result 内容
       if (err instanceof UpstreamContentBlockedError) {
-        yield { type: 'blocked', signal: 'upstream_400' };
+        yield blockedEvent('upstream_400');
         return;
       }
-      yield {
-        type: 'error',
-        code: 'provider_error',
-        message: err instanceof Error ? err.message : String(err),
-      };
       // 收敛请求失败与 §8.2 模型请求失败语义一致：只发 error，不开 done
+      yield errorEvent('provider_error', err instanceof Error ? err.message : String(err));
       return;
     }
   }
