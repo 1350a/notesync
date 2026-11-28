@@ -32,6 +32,9 @@ export const SSE_HEADERS = {
  * 前端拿到空流、无 error 事件，与其余错误路径的口径不一致。
  * content_blocked：上游拦截（响应形态归一，见 lib/safety/block-detect.ts）。
  * input_blocked：服务端输入兜底拦截（结构/指令形态判定，带 signal/category/reason）。
+ * parse_error：工具调用解析兜底失败（lib/tools/loop.ts 内标注，doc/tool-protocol.md §5.3），
+ * 此前 union 漏列导致该 code 只在注释里存在、无类型约束。
+ * no_text_material：整卷诊断取材为空（模型不收图片本体且 OCR 未转写，/api/diagnose-paper）。
  */
 export type SseErrorCode =
   | 'invalid_request'
@@ -40,6 +43,8 @@ export type SseErrorCode =
   | 'provider_error'
   | 'no_model'
   | 'no_content'
+  | 'no_text_material'
+  | 'parse_error'
   | 'content_blocked'
   | 'input_blocked';
 
@@ -88,5 +93,50 @@ export async function readJsonBody<T>(
     return { ok: true, body: (await request.json()) as T };
   } catch {
     return { ok: false, response: errorStream({ code: 'invalid_request', error: errorText }) };
+  }
+}
+
+/**
+ * SSE 分帧解析（服务端事件与客户端消费共用一份实现）：
+ * 空行分帧，event:/data: 行解析，多行 data 按 \n 聚合（SSE 规范行为）。
+ * 此前客户端在 useChat 与 UploadArea 各写一份且行为已漂移（后者只取首行 data）。
+ * JSON 不合法的帧静默丢弃——与服务端 readJsonBody「不让脏帧炸掉整条流」的口径一致。
+ */
+export function parseSseChunk(chunk: string): { event: string; data: unknown } | null {
+  let event = 'message';
+  const dataLines: string[] = [];
+  for (const line of chunk.split('\n')) {
+    if (line.startsWith('event:')) event = line.slice(6).trim();
+    else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+  }
+  if (dataLines.length === 0) return null;
+  try {
+    return { event, data: JSON.parse(dataLines.join('\n')) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 逐事件消费 SSE 响应流，直到流关闭。网络断流等读取异常向上抛出，
+ * 由调用方按 AbortError / 网络异常分型处理；单帧解析失败不中断消费。
+ */
+export async function consumeSse(
+  body: ReadableStream<Uint8Array>,
+  onEvent: (event: string, data: unknown) => void,
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const chunks = buffer.split('\n\n');
+    buffer = chunks.pop() ?? '';
+    for (const chunk of chunks) {
+      const parsed = parseSseChunk(chunk);
+      if (parsed) onEvent(parsed.event, parsed.data);
+    }
   }
 }

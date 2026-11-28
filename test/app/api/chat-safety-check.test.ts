@@ -139,10 +139,11 @@ afterAll(() => {
 });
 
 describe('safety_check=high（开启态全链路）', () => {
+  // 路由模块图自 runtime 下沉后更深，全量并行时默认 10s 钩子超时在负载边缘（曾见抖动），显式放宽
   beforeAll(async () => {
     vi.stubEnv('DEEPSEEK_SAFETY_CHECK', 'high');
     await loadRoute();
-  });
+  }, 30_000);
 
   it('请求体必带 safety_check；输入 400 Content Exists Risk 归一 content_blocked/upstream_400', async () => {
     const before = received.length;
