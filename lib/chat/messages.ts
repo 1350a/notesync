@@ -431,3 +431,26 @@ export function buildProviderMessages(
 
   return { messages, droppedImageMessages, droppedFileMessages };
 }
+
+/**
+ * 发送前回填上一条 assistant 的 ask_user 中断（doc/chat-history.md §8.3 顺带修正）。
+ *
+ * ask_user 是中断语义、没有 tool_result 事件，不回填则"等待回答"永远挂起。
+ * 提成纯函数是为了在发送链路上**先算再同步写 ref**：请求体组装读的是 ref，
+ * 若只靠 setMessages 的 updater，闭包里读到的仍是回填前的数组。
+ */
+export function backfillAwaitingQuestions(prev: ChatMsg[]): ChatMsg[] {
+  const i = prev.length - 1;
+  const last = prev[i];
+  if (last?.role !== 'assistant' || !last.awaitingQuestions?.length) return prev;
+  const next = [...prev];
+  next[i] = {
+    ...last,
+    toolCalls: (last.toolCalls ?? []).map((t) =>
+      t.name === 'ask_user' && !t.result
+        ? { ...t, result: { ok: true, summary: '用户已回答', ms: 0 } }
+        : t
+    ),
+  };
+  return next;
+}

@@ -11,6 +11,25 @@ interface ModelsResponse {
   message?: string;
 }
 
+/** 服务端探测结果的整体状态（七个字段永远同涨同落，单一 state 整体替换） */
+interface ModelsState {
+  models: ProviderModel[];
+  providers: ProviderStatus[];
+  status: ModelProbeStatus;
+  available: boolean;
+  message?: string;
+  error?: string;
+}
+
+const INITIAL_STATE: ModelsState = {
+  models: [],
+  providers: [],
+  status: 'unconfigured',
+  available: false,
+  message: undefined,
+  error: undefined,
+};
+
 export interface UseModelsResult {
   /** 可请求的模型列表（首项为后端推荐的默认模型） */
   models: ProviderModel[];
@@ -35,13 +54,10 @@ export interface UseModelsResult {
  * 首屏加载走 requestModels + then 回调更新状态，避免在 effect 内同步 setState。
  */
 export function useModels(): UseModelsResult {
-  const [models, setModels] = useState<ProviderModel[]>([]);
-  const [providers, setProviders] = useState<ProviderStatus[]>([]);
-  const [status, setStatus] = useState<ModelProbeStatus>('unconfigured');
-  const [available, setAvailable] = useState(false);
-  const [message, setMessage] = useState<string | undefined>(undefined);
+  // 服务端探测结果作为单一 state 整体替换：此前七个 useState 每次整体同涨同落，
+  // applySuccess/applyFailure 要逐字段手工镜像（漏一个就留下脏状态）
+  const [state, setState] = useState<ModelsState>(INITIAL_STATE);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | undefined>(undefined);
 
   /** 纯请求：不触碰任何状态 */
   const requestModels = useCallback(async (refresh: boolean): Promise<ModelsResponse> => {
@@ -53,24 +69,6 @@ export function useModels(): UseModelsResult {
     return (await res.json()) as ModelsResponse;
   }, []);
 
-  const applySuccess = useCallback((data: ModelsResponse) => {
-    setModels(data.models ?? []);
-    setProviders(data.providers ?? []);
-    setStatus(data.status ?? 'unconfigured');
-    setAvailable(Boolean(data.available));
-    setMessage(data.message);
-    setError(undefined);
-  }, []);
-
-  const applyFailure = useCallback((reason: string) => {
-    setModels([]);
-    setProviders([]);
-    setStatus('unconfigured');
-    setAvailable(false);
-    setMessage(undefined);
-    setError(reason);
-  }, []);
-
   const describeError = (err: unknown): string =>
     err instanceof Error ? `模型列表获取失败：${err.message}` : '模型列表获取失败';
 
@@ -78,10 +76,19 @@ export function useModels(): UseModelsResult {
     let alive = true;
     requestModels(false)
       .then((data) => {
-        if (alive) applySuccess(data);
+        if (alive) {
+          setState({
+            models: data.models ?? [],
+            providers: data.providers ?? [],
+            status: data.status ?? 'unconfigured',
+            available: Boolean(data.available),
+            message: data.message,
+            error: undefined,
+          });
+        }
       })
       .catch((err: unknown) => {
-        if (alive) applyFailure(describeError(err));
+        if (alive) setState({ ...INITIAL_STATE, error: describeError(err) });
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -89,18 +96,26 @@ export function useModels(): UseModelsResult {
     return () => {
       alive = false;
     };
-  }, [requestModels, applySuccess, applyFailure]);
+  }, [requestModels]);
 
   const reload = useCallback(async () => {
     setLoading(true);
     try {
-      applySuccess(await requestModels(true));
+      const data = await requestModels(true);
+      setState({
+        models: data.models ?? [],
+        providers: data.providers ?? [],
+        status: data.status ?? 'unconfigured',
+        available: Boolean(data.available),
+        message: data.message,
+        error: undefined,
+      });
     } catch (err: unknown) {
-      applyFailure(describeError(err));
+      setState({ ...INITIAL_STATE, error: describeError(err) });
     } finally {
       setLoading(false);
     }
-  }, [requestModels, applySuccess, applyFailure]);
+  }, [requestModels]);
 
-  return { models, providers, status, available, message, loading, error, reload };
+  return { ...state, loading, reload };
 }
