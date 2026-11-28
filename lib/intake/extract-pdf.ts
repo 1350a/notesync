@@ -21,20 +21,25 @@ const PDF_STANDARD_FONTS_URL = '/pdfjs/standard_fonts/';
 export const MAX_PDF_PAGES = 80;
 
 /**
- * PDF → 纯文本；扫描件（无文字层）返回空串，由调用方给降级提示。
+ * PDF → 纯文本的 ok 判别联合（与目录内其他 extractor 同一失败契约）：
+ * 扫描件（无文字层）返回 ok:true + 空串，由调用方给降级提示（两入口文案不同）；
+ * 解析异常（坏文件 / worker 失败）归 ok:false，不再向调用方抛错。
  * maxChars 由入口定：聊天 200_000（MAX_TEXT_FILE_CHARS）/ 诊断 20_000。
  */
-export async function extractPdfText(file: File, maxChars: number): Promise<string> {
-  const pdfjs = await import('pdfjs-dist');
-  pdfjs.GlobalWorkerOptions.workerSrc = PDF_WORKER_SRC;
+export type PdfExtractResult = { ok: true; text: string } | { ok: false; reason: string };
 
-  const doc = await pdfjs.getDocument({
-    data: await file.arrayBuffer(),
-    cMapUrl: PDF_CMAP_URL,
-    cMapPacked: true,
-    standardFontDataUrl: PDF_STANDARD_FONTS_URL,
-  }).promise;
+export async function extractPdfText(file: File, maxChars: number): Promise<PdfExtractResult> {
+  let doc: import('pdfjs-dist').PDFDocumentProxy | null = null;
   try {
+    const pdfjs = await import('pdfjs-dist');
+    pdfjs.GlobalWorkerOptions.workerSrc = PDF_WORKER_SRC;
+
+    doc = await pdfjs.getDocument({
+      data: await file.arrayBuffer(),
+      cMapUrl: PDF_CMAP_URL,
+      cMapPacked: true,
+      standardFontDataUrl: PDF_STANDARD_FONTS_URL,
+    }).promise;
     const pages = Math.min(doc.numPages, MAX_PDF_PAGES);
     let text = '';
     for (let pageNo = 1; pageNo <= pages; pageNo++) {
@@ -48,8 +53,11 @@ export async function extractPdfText(file: File, maxChars: number): Promise<stri
       if (line) text += `${line}\n`;
       if (text.length >= maxChars) break;
     }
-    return text.slice(0, maxChars).trim();
+    return { ok: true, text: text.slice(0, maxChars).trim() };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason: message };
   } finally {
-    await doc.destroy();
+    await doc?.destroy();
   }
 }

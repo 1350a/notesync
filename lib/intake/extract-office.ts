@@ -8,11 +8,10 @@
  */
 import type { OfficeFormat } from './detect.ts';
 
-export interface OfficeExtractResult {
-  text: string;
-  /** 未提取到内容 / 截断 / 解析失败的降级原因 */
-  warning?: string;
-}
+/** ok 判别联合（与目录内其他 extractor 同一失败契约）：截断属部分成功，带 warning */
+export type OfficeExtractResult =
+  | { ok: true; text: string; warning?: string }
+  | { ok: false; reason: string };
 
 /** XML 五类实体 + 数字/十六进制字符引用解码 */
 function decodeXmlEntities(input: string): string {
@@ -88,13 +87,13 @@ export async function extractOfficeText(
         ? await extractDocxText(file)
         : await extractPptxText(file, maxChars);
     const trimmed = text.trim();
-    if (!trimmed) return { text: '', warning: '未提取到文字内容' };
+    if (!trimmed) return { ok: false, reason: '未提取到文字内容' };
     if (trimmed.length > maxChars) {
-      return { text: trimmed.slice(0, maxChars), warning: `内容超过 ${maxChars} 字符，已截断` };
+      return { ok: true, text: trimmed.slice(0, maxChars), warning: `内容超过 ${maxChars} 字符，已截断` };
     }
-    return { text: trimmed };
+    return { ok: true, text: trimmed };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return { text: '', warning: `解析失败：${message}` };
+    return { ok: false, reason: `解析失败：${message}` };
   }
 }

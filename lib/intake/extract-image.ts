@@ -7,6 +7,7 @@
  * （依赖 Image/canvas/FileReader）。
  */
 import { sniffImageFormat, type ImageMagic } from './detect.ts';
+import { dataUrlByteLength } from '../util/base64.ts';
 
 /** 原始字节超过该值触发缩放 */
 const RESIZE_INPUT_BYTES = 4 * 1024 * 1024;
@@ -125,8 +126,8 @@ export async function extractImageIntake(file: File): Promise<ImageIntakeResult>
   }
 
   const edge = Math.max(img.naturalWidth, img.naturalHeight);
-  // dataUrl base64 段还原出的原始字节数（4/3 膨胀）
-  const byteLength = Math.floor((dataUrl.length - dataUrl.indexOf(',') - 1) * 0.75);
+  // dataUrl base64 段还原出的原始字节数（精确式收敛在 lib/util/base64）
+  const byteLength = dataUrlByteLength(dataUrl);
   const needsResize = edge > RESIZE_INPUT_EDGE || byteLength > RESIZE_INPUT_BYTES;
 
   // JPG/PNG 且不需要缩放：原样保留，不重编码（避免 JPEG 二次有损）

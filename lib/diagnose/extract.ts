@@ -19,14 +19,14 @@ const MAX_PDF_CHARS = 20000;
 /** Office 提取字符上限：与 PDF 对齐（doc/file-intake.md §7），聊天侧另有 20 万上限 */
 const MAX_OFFICE_CHARS = 20000;
 
-/** Office / .doc 统一转 DiagnoseAttachment：text 通道，warning 透传 */
+/** Office / .doc 统一转 DiagnoseAttachment：text 通道，warning 透传（失败按空内容降级） */
 function officeAttachment(
   name: string,
   category: ReviseCategory,
   result: OfficeExtractResult
 ): DiagnoseAttachment {
-  if (!result.text.trim()) {
-    return { name, category, warning: result.warning ?? '未提取到内容' };
+  if (!result.ok) {
+    return { name, category, warning: result.reason };
   }
   return { name, category, text: result.text, warning: result.warning };
 }
@@ -63,8 +63,12 @@ export async function extractAttachment(
     }
 
     if (kind === 'pdf') {
-      const text = await extractPdfText(file, MAX_PDF_CHARS);
-      return text ? { ...base, text } : { ...base, warning: '未提取到文字，可能是扫描件或纯图片 PDF' };
+      const result = await extractPdfText(file, MAX_PDF_CHARS);
+      // 解析异常不再向本层抛错（契约已收进 ok:false）；空文本留给调用方按扫描件降级
+      if (!result.ok) return { ...base, warning: `内容提取失败：${result.reason}` };
+      return result.text
+        ? { ...base, text: result.text }
+        : { ...base, warning: '未提取到文字，可能是扫描件或纯图片 PDF' };
     }
 
     if (kind === 'office') {
