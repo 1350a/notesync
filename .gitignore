@@ -49,5 +49,9 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
+# 服务端访问日志（lib/log/access-log.ts 运行时写入，不进版本库）
+/logs/
+
 # ZCode session tooling artifacts
 .zcode/
+.mimosa/
