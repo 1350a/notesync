@@ -10,11 +10,15 @@
  *
  * 历史实现（聚合 ollama 模型列表）已注释保留在文件底部。
  */
+import { logAccess } from "@/lib/log/access-log";
 import { getModelList } from "@/lib/provider";
+import { readClientId } from "@/lib/sse";
 
 export async function GET(request: Request) {
   // 匿名客户端标识（doc/user-settings.md §4）：仅日志追溯，不参与缓存/路由
-  console.log(`[models] client=${request.headers.get('x-client-id') ?? 'anonymous'}`);
+  const clientId = readClientId(request);
+  logAccess({ route: '/api/models', action: 'models', clientId });
+  console.log(`[models] client=${clientId}`);
   const force = new URL(request.url).searchParams.get("refresh") === "1";
   const result = await getModelList(force);
   return Response.json(

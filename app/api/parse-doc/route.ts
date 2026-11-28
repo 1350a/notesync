@@ -6,19 +6,16 @@
  *
  * MOCK_PARSE_DOC=1 时不碰解析库，直接返回占位文本——零依赖验证接线。
  */
+import { apiError, parseJsonBody, unexpectedError } from '@/lib/api/http';
+import { logAccess } from '@/lib/log/access-log';
+import { readClientId } from '@/lib/sse';
 import { ParseDocError, parseDocBuffer, parseDocDataUrl } from '@/lib/parse/doc';
 
-function docError(status: number, code: string, message: string): Response {
-  return Response.json({ error: code, message }, { status });
-}
-
 export async function POST(request: Request) {
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return docError(400, 'invalid_request', '请求体不是合法 JSON');
-  }
+  logAccess({ route: '/api/parse-doc', action: 'parse-doc', clientId: readClientId(request) });
+  const parsedBody = await parseJsonBody(request);
+  if (!parsedBody.ok) return parsedBody.response;
+  const body = parsedBody.body;
 
   const fields =
     body && typeof body === 'object' && !Array.isArray(body)
@@ -26,7 +23,7 @@ export async function POST(request: Request) {
       : {};
   const { dataUrl, name } = fields;
   if (typeof dataUrl !== 'string' || !dataUrl) {
-    return docError(400, 'invalid_request', 'dataUrl 必须是 base64 编码的 dataUrl 字符串');
+    return apiError(400, 'invalid_request', 'dataUrl 必须是 base64 编码的 dataUrl 字符串');
   }
 
   if (process.env.MOCK_PARSE_DOC === '1') {
@@ -41,9 +38,9 @@ export async function POST(request: Request) {
   } catch (err) {
     if (err instanceof ParseDocError) {
       const status = err.code === 'too_large' ? 413 : 400;
-      return docError(status, err.code, err.message);
+      return apiError(status, err.code, err.message);
     }
-    return docError(400, 'invalid_request', 'dataUrl 解码失败');
+    return apiError(400, 'invalid_request', 'dataUrl 解码失败');
   }
 
   try {
@@ -51,11 +48,9 @@ export async function POST(request: Request) {
     return Response.json({ text });
   } catch (err) {
     if (err instanceof ParseDocError) {
-      return docError(500, err.code, err.message);
+      return apiError(500, err.code, err.message);
     }
     // 防御分支：库内错误都已映射，走到这里说明有未预期异常
-    const reason = err instanceof Error ? err.message : String(err);
-    console.error(`[parse-doc] unexpected: ${reason}`);
-    return docError(500, 'parse_error', '文档解析发生未预期错误');
+    return unexpectedError('parse-doc', err, 'parse_error', '文档解析发生未预期错误');
   }
 }
