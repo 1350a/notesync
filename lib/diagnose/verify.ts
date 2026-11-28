@@ -37,9 +37,7 @@ function toMathNotation(text: string): string {
     .replace(/√([\p{L}\p{N}.]+)/gu, 'sqrt($1)')
     .replace(/×/g, '*')
     .replace(/÷/g, '/')
-    .replace(/π/g, 'pi')
-    .replace(/²/g, '^2')
-    .replace(/³/g, '^3');
+    .replace(/π/g, 'pi');
 }
 
 /** 去掉「x=」「答：」「解：」这类外壳；赋值前缀视为记法而非表达式内容 */
