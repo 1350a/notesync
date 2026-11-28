@@ -34,8 +34,31 @@ import type {
   ThinkingEffort,
   TokenUsage,
 } from './types.ts';
+import { makeProviderModel } from './types.ts';
 import { MAX_ERROR_LOG_CHARS, extractUpstreamMessage, redactUpstreamText } from '../safety/redact.ts';
 import { UpstreamContentBlockedError } from './errors.ts';
+
+/**
+ * Provider 协议能力表：把「custom 端点对未知字段严格校验」「deepseek 支持流式 usage」
+ * 「思考回传仅 deepseek」这类分派知识收拢为单一出处。此前按 name 的开关散在
+ * mapThinkingParam / normalizeMessagesForRequestBody / mapMaxTokens / buildBody 四处，
+ * 新增 Provider 要记得改四个开关位；现在加一行能力声明即可。
+ */
+const PROTOCOL_CAPABILITIES: Record<
+  'deepseek' | 'zhipu' | 'custom',
+  {
+    /** 未知字段严格校验：thinking / max_tokens 等扩展字段一律不下发 */
+    strictUnknownFields: boolean;
+    /** 支持 stream_options.include_usage（流式用量回传） */
+    streamUsage: boolean;
+    /** 思考回传字段 reasoning_content 随历史上行 */
+    reasoningEcho: boolean;
+  }
+> = {
+  deepseek: { strictUnknownFields: false, streamUsage: true, reasoningEcho: true },
+  zhipu: { strictUnknownFields: false, streamUsage: false, reasoningEcho: false },
+  custom: { strictUnknownFields: true, streamUsage: false, reasoningEcho: false },
+};
 
 /**
  * 思考强度 → Provider 请求体参数映射（doc/user-settings.md §2.1，协议预留的两个参数名）。
@@ -44,14 +67,14 @@ import { UpstreamContentBlockedError } from './errors.ts';
  *   off 不发送（实测 thinking.type=disabled 关不掉 glm-5.3-flashx，下发只会制造「已关闭」的假象，
  *   UI 该档因此标注为「默认」而非「关闭」，见 lib/settings/types.ts 的 THINKING_OFF_PROVIDERS）；
  * - deepseek：reasoning_effort 档位；off 不发送（关闭语义 = 选用非推理模型，由模型下拉承担）；
- * - custom：恒不发送——自定义端点对未知字段可能严格校验（与 user 字段开关同口径）。
+ * - custom：恒不发送——自定义端点对未知字段可能严格校验（能力表 strictUnknownFields）。
  */
 export function mapThinkingParam(
   name: 'deepseek' | 'zhipu' | 'custom',
   thinking: ThinkingEffort | undefined,
 ): Record<string, unknown> | null {
   if (!thinking) return null;
-  if (name === 'custom') return null;
+  if (PROTOCOL_CAPABILITIES[name].strictUnknownFields) return null;
   if (name === 'zhipu') {
     if (thinking === 'off') return null;
     return { thinking: { type: 'enabled' } };
@@ -62,17 +85,17 @@ export function mapThinkingParam(
 }
 
 /**
- * 请求体消息序列的 Provider 分流：思考回传字段 reasoning_content 仅 deepseek 下发，
- * 且仅在该请求本身处于思考模式时携带——思考关闭的请求没有回传语义，非思考端点
- * 收到无效字段反而可能被严格校验拒绝。zhipu / custom 对未知字段可能严格校验
- * （与 user / thinking 字段同口径）。协议口径见 doc/tool-protocol.md §4.3。
+ * 请求体消息序列的 Provider 分流：思考回传字段 reasoning_content 仅声明了该能力的
+ * Provider（deepseek）下发，且仅在该请求本身处于思考模式时携带——思考关闭的请求
+ * 没有回传语义，非思考端点收到无效字段反而可能被严格校验拒绝。
+ * 协议口径见 doc/tool-protocol.md §4.3。
  */
 export function normalizeMessagesForRequestBody(
   name: 'deepseek' | 'zhipu' | 'custom',
   messages: ProviderMessage[],
   thinking?: ThinkingEffort,
 ): ProviderMessage[] {
-  const keepReasoning = name === 'deepseek' && mapThinkingParam(name, thinking) !== null;
+  const keepReasoning = PROTOCOL_CAPABILITIES[name].reasoningEcho && mapThinkingParam(name, thinking) !== null;
   if (keepReasoning) return messages;
   return messages.map((m) => {
     if (m.role !== 'assistant' || m.reasoning_content === undefined) return m;
@@ -86,13 +109,13 @@ export function normalizeMessagesForRequestBody(
  * 思考/输出预算上限 → Provider 请求体 max_tokens 的映射（doc/user-settings.md §2.1）。
  * 返回 undefined 表示本次不携带该字段（跟随 provider 默认）。
  * - deepseek / zhipu：官方 OpenAI 兼容接口支持 max_tokens，按值下发；
- * - custom：恒不下发——自定义端点对未知字段可能严格校验（与 thinking / user 字段同口径）。
+ * - custom：恒不下发——自定义端点对未知字段可能严格校验（能力表 strictUnknownFields）。
  */
 export function mapMaxTokens(
   name: 'deepseek' | 'zhipu' | 'custom',
   maxTokens: number | undefined,
 ): number | undefined {
-  if (name === 'custom') return undefined;
+  if (PROTOCOL_CAPABILITIES[name].strictUnknownFields) return undefined;
   if (typeof maxTokens !== 'number' || !Number.isFinite(maxTokens)) return undefined;
   // 二次防呆：即使调用方漏做归一，也不把 0/负数/小数塞进请求体
   if (maxTokens < 1) return undefined;
@@ -289,16 +312,43 @@ export class OpenAICompatProvider implements LLMProvider {
   }
 
   private toProviderModel(name: string, source: ModelSource): ProviderModel {
-    return {
-      name,
-      model: name,
-      modified_at: new Date().toISOString(),
-      size: 0,
-      digest: "",
-      details: { family: this.name },
-      provider: this.name,
-      source,
-    };
+    return makeProviderModel(name, this.name, source);
+  }
+
+  /**
+   * 在线枚举 {baseUrl}/models 的共享出口（常规探测与聚焦健康探测的同构段下沉）：
+   * 同样的超时控制、同样的状态序列（401 / 403 / 非 2xx / 空清单 / 异常 / 成功），
+   * 此前两份逐字实现靠注释约定「保持一致」，现由本方法唯一实现。
+   * 调用方只负责把结果映射为各自的 ModelProbe 文案与模型清单。
+   */
+  private async fetchModelEnumeration(): Promise<
+    | { kind: 'unauthorized' }
+    | { kind: 'forbidden' }
+    | { kind: 'http'; status: number }
+    | { kind: 'empty' }
+    | { kind: 'ok'; ids: string[] }
+    | { kind: 'failure'; timedOut: boolean }
+  > {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.probeTimeoutMs);
+    try {
+      const res = await fetch(`${this.baseUrl}/models`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${this.apiKey}` },
+        signal: controller.signal,
+        cache: "no-store",
+      });
+      if (res.status === 401) return { kind: 'unauthorized' };
+      if (res.status === 403) return { kind: 'forbidden' };
+      if (!res.ok) return { kind: 'http', status: res.status };
+      const ids = parseModelIds(await res.json().catch(() => null));
+      if (ids.length === 0) return { kind: 'empty' };
+      return { kind: 'ok', ids };
+    } catch {
+      return { kind: 'failure', timedOut: controller.signal.aborted };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**
@@ -333,177 +383,110 @@ export class OpenAICompatProvider implements LLMProvider {
       return this.probeCatalogHealth(configuredModel);
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.probeTimeoutMs);
-    try {
-      const res = await fetch(`${this.baseUrl}/models`, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${this.apiKey}` },
-        signal: controller.signal,
-        cache: "no-store",
-      });
-
-      if (res.status === 401) {
+    const result = await this.fetchModelEnumeration();
+    const fallback = (reason: string): ModelProbe => ({
+      status: 'degraded',
+      models: this.whitelistModels(),
+      configuredModel,
+      source: 'fallback',
+      reason,
+    });
+    switch (result.kind) {
+      case 'unauthorized':
         // 判定口径：Key 填了就算已配置。Key 是否有效由真实调用暴露，
         // 不在探测阶段把整家 Provider 从下拉里抹掉。
         return {
-          status: "unauthorized",
+          status: 'unauthorized',
           models: this.whitelistModels(),
           configuredModel,
-          source: "fallback",
+          source: 'fallback',
           reason: `${this.displayName} API Key 无效（HTTP 401），当前为内置白名单，调用会被上游拒绝`,
         };
-      }
-      if (res.status === 403) {
+      case 'forbidden':
+        return fallback(`${this.displayName} 的 Key 无 /models 读取权限（HTTP 403），使用内置白名单`);
+      case 'http':
+        return fallback(`${this.displayName} 模型枚举失败（HTTP ${result.status}）`);
+      case 'empty':
+        return fallback(`${this.displayName} 模型枚举结果为空`);
+      case 'failure':
+        return fallback(
+          result.timedOut
+            ? `${this.displayName} 模型枚举超时（>${this.probeTimeoutMs}ms）`
+            : `${this.displayName} 模型枚举网络异常`,
+        );
+      case 'ok': {
+        if (!configuredModel) {
+          return {
+            status: 'ok',
+            models: result.ids,
+            source: 'remote',
+            reason: '未配置 CUSTOM_MODEL，使用端点返回的首个模型',
+          };
+        }
+        const hit = matchModelName(configuredModel, result.ids);
+        if (hit) {
+          return {
+            status: 'ok',
+            models: dedupe([hit, ...result.ids]),
+            configuredModel,
+            source: 'remote',
+          };
+        }
         return {
-          status: "degraded",
-          models: this.whitelistModels(),
+          status: 'degraded',
+          models: dedupe([configuredModel, ...result.ids]),
           configuredModel,
-          source: "fallback",
-          reason: `${this.displayName} 的 Key 无 /models 读取权限（HTTP 403），使用内置白名单`,
+          source: 'remote',
+          reason: `配置模型 ${configuredModel} 不在枚举结果中，已置顶但仍可能调用失败`,
         };
       }
-      if (!res.ok) {
-        return {
-          status: "degraded",
-          models: this.whitelistModels(),
-          configuredModel,
-          source: "fallback",
-          reason: `${this.displayName} 模型枚举失败（HTTP ${res.status}）`,
-        };
-      }
-
-      const ids = parseModelIds(await res.json().catch(() => null));
-      if (ids.length === 0) {
-        return {
-          status: "degraded",
-          models: this.whitelistModels(),
-          configuredModel,
-          source: "fallback",
-          reason: `${this.displayName} 模型枚举结果为空`,
-        };
-      }
-
-      if (!configuredModel) {
-        return {
-          status: "ok",
-          models: ids,
-          source: "remote",
-          reason: "未配置 CUSTOM_MODEL，使用端点返回的首个模型",
-        };
-      }
-
-      const hit = matchModelName(configuredModel, ids);
-      if (hit) {
-        return {
-          status: "ok",
-          models: dedupe([hit, ...ids]),
-          configuredModel,
-          source: "remote",
-        };
-      }
-      return {
-        status: "degraded",
-        models: dedupe([configuredModel, ...ids]),
-        configuredModel,
-        source: "remote",
-        reason: `配置模型 ${configuredModel} 不在枚举结果中，已置顶但仍可能调用失败`,
-      };
-    } catch {
-      const timeout = controller.signal.aborted;
-      return {
-        status: "degraded",
-        models: this.whitelistModels(),
-        configuredModel,
-        source: "fallback",
-        reason: timeout
-          ? `${this.displayName} 模型枚举超时（>${this.probeTimeoutMs}ms）`
-          : `${this.displayName} 模型枚举网络异常`,
-      };
-    } finally {
-      clearTimeout(timer);
     }
   }
 
   /**
    * 聚焦清单模式的健康探测：在线枚举只判定鉴权与可达性，模型名一律取静态目录。
-   * 状态映射（401 / 403 / 网络异常等）与常规探测保持一致，避免两套口径。
+   * 状态序列与常规探测同源（fetchModelEnumeration），仅文案口径不同。
    */
   private async probeCatalogHealth(configuredModel?: string): Promise<ModelProbe> {
     const models = this.whitelistModels();
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.probeTimeoutMs);
-    try {
-      const res = await fetch(`${this.baseUrl}/models`, {
-        method: "GET",
-        headers: { Authorization: `Bearer ${this.apiKey}` },
-        signal: controller.signal,
-        cache: "no-store",
-      });
-      if (res.status === 401) {
+    const result = await this.fetchModelEnumeration();
+    const fallback = (reason: string): ModelProbe => ({
+      status: 'degraded',
+      models,
+      configuredModel,
+      source: 'fallback',
+      reason,
+    });
+    switch (result.kind) {
+      case 'unauthorized':
         return {
-          status: "unauthorized",
+          status: 'unauthorized',
           models,
           configuredModel,
-          source: "fallback",
+          source: 'fallback',
           reason: `${this.displayName} API Key 无效（HTTP 401），当前为聚焦清单，调用会被上游拒绝`,
         };
-      }
-      if (res.status === 403) {
+      case 'forbidden':
+        return fallback(`${this.displayName} 的 Key 无 /models 读取权限（HTTP 403），使用聚焦清单`);
+      case 'http':
+        return fallback(`${this.displayName} 健康检查失败（HTTP ${result.status}），使用聚焦清单`);
+      case 'empty':
+        return fallback(`${this.displayName} 模型枚举结果为空，使用聚焦清单`);
+      case 'failure':
+        return fallback(
+          result.timedOut
+            ? `${this.displayName} 健康检查超时（>${this.probeTimeoutMs}ms）`
+            : `${this.displayName} 健康检查网络异常，使用聚焦清单`,
+        );
+      case 'ok':
         return {
-          status: "degraded",
+          status: 'ok',
           models,
           configuredModel,
-          source: "fallback",
-          reason: `${this.displayName} 的 Key 无 /models 读取权限（HTTP 403），使用聚焦清单`,
+          source: 'fallback',
+          reason: `${this.displayName} 在线校验通过，展示聚焦模型清单`,
         };
-      }
-      if (!res.ok) {
-        return {
-          status: "degraded",
-          models,
-          configuredModel,
-          source: "fallback",
-          reason: `${this.displayName} 健康检查失败（HTTP ${res.status}），使用聚焦清单`,
-        };
-      }
-      const ids = parseModelIds(await res.json().catch(() => null));
-      if (ids.length === 0) {
-        return {
-          status: "degraded",
-          models,
-          configuredModel,
-          source: "fallback",
-          reason: `${this.displayName} 模型枚举结果为空，使用聚焦清单`,
-        };
-      }
-      return {
-        status: "ok",
-        models,
-        configuredModel,
-        source: "fallback",
-        reason: `${this.displayName} 在线校验通过，展示聚焦模型清单`,
-      };
-    } catch {
-      const timeout = controller.signal.aborted;
-      return {
-        status: "degraded",
-        models,
-        configuredModel,
-        source: "fallback",
-        reason: timeout
-          ? `${this.displayName} 健康检查超时（>${this.probeTimeoutMs}ms）`
-          : `${this.displayName} 健康检查网络异常，使用聚焦清单`,
-      };
-    } finally {
-      clearTimeout(timer);
     }
-  }
-
-  /** 模型列表：真实来源为 probe 结果（不再返回纯静态白名单） */
-  async listModels(): Promise<ProviderModel[]> {
-    const probe = await this.probe();
-    return probe.models.map((name) => this.toProviderModel(name, probe.source));
   }
 
   /**
@@ -541,9 +524,9 @@ export class OpenAICompatProvider implements LLMProvider {
     const maxTokens = mapMaxTokens(this.name, options.maxTokens);
     if (maxTokens !== undefined) body.max_tokens = maxTokens;
     // 流式用量（doc/implementation-status.md 偏差项）：OpenAI 协议默认只在非流式返回 usage，
-    // 流式必须显式声明 include_usage 才会补一个纯 usage chunk。仅 deepseek 官方文档写明支持，
-    // zhipu / custom 一律不发，避免未知字段被严格校验端点拒绝。
-    if (stream && this.name === 'deepseek') {
+    // 流式必须显式声明 include_usage 才会补一个纯 usage chunk。按能力表下发——
+    // 仅 deepseek 官方文档写明支持，zhipu / custom 一律不发，避免未知字段被严格校验端点拒绝。
+    if (stream && PROTOCOL_CAPABILITIES[this.name].streamUsage) {
       body.stream_options = { include_usage: true };
     }
     // 服务端内容安全审核（safety-protocol.md §3.2）：仅声明了档位的 Provider 下发，
@@ -651,12 +634,7 @@ export class OpenAICompatProvider implements LLMProvider {
     return { content, reasoning: reasoning || undefined, refusal };
   }
 
-  async complete(options: CompleteOptions): Promise<string> {
-    const r = await this.completeRaw(options);
-    return r.content;
-  }
-
-  /** 详细补全：透出 reasoning 思考过程（供 /api/chat 透传） */
+  /** 详细补全：透出 reasoning 思考过程与工具调用（诊断与聊天链路的实际入口） */
   async completeDetailed(options: CompleteOptions): Promise<CompleteDetailedResult> {
     return this.completeRaw(options);
   }
@@ -686,13 +664,13 @@ export class OpenAICompatProvider implements LLMProvider {
       error?: { message?: string };
     };
     if (data.error?.message) {
-      // 流式 body 内的错误同样可能带 request_id / 账号信息：日志留原文，响应留脱敏摘要
+      // body 内的错误同样可能带 request_id / 账号信息：日志留原文，响应留脱敏摘要
       const rawErr = data.error.message;
       console.error(
-        `[provider] ${this.name} 流式响应错误：${rawErr.slice(0, MAX_ERROR_LOG_CHARS)}`,
+        `[provider] ${this.name} 响应错误：${rawErr.slice(0, MAX_ERROR_LOG_CHARS)}`,
       );
       throw new Error(
-        `${this.displayName} 返回错误：${redactUpstreamText(rawErr) || '上游流式响应返回错误'}`,
+        `${this.displayName} 返回错误：${redactUpstreamText(rawErr) || '上游响应返回错误'}`,
       );
     }
     const choice = data.choices?.[0];
@@ -705,17 +683,7 @@ export class OpenAICompatProvider implements LLMProvider {
     };
   }
 
-  /**
-   * 流式补全：解析 OpenAI SSE（data: {...} 增量），逐段 yield 文本增量。
-   * DeepSeek / 智谱 / 自定义 OpenAI 兼容端点均支持 stream: true。
-   */
-  async *streamComplete(options: CompleteOptions): AsyncGenerator<string> {
-    for await (const delta of this.streamRaw(options)) {
-      if (delta.content) yield delta.content;
-    }
-  }
-
-  /** 详细流式补全：逐段透出 content / reasoning / toolCall 增量（供 /api/chat SSE 透传） */
+  /** 详细流式补全：逐段透出 content / reasoning / toolCall 增量（工具循环的实际入口） */
   async *streamDetailed(options: CompleteOptions): AsyncGenerator<StreamDelta> {
     yield* this.streamRaw(options);
   }

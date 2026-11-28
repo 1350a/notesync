@@ -22,11 +22,6 @@ const CUSTOM_MODEL = process.env.CUSTOM_MODEL || "";
  */
 const CUSTOM_ALLOW_IMAGES = process.env.CUSTOM_ALLOW_IMAGES === "1";
 
-/** key + base url 齐备才认为自定义模型可用（模型名可由 /models 枚举获得） */
-export function customAvailable(): boolean {
-  return Boolean(CUSTOM_API_KEY && CUSTOM_BASE_URL);
-}
-
 export class CustomProvider extends OpenAICompatProvider {
   constructor() {
     super({
@@ -47,8 +42,3 @@ export class CustomProvider extends OpenAICompatProvider {
 
 /** 单例导出 */
 export const customProvider = new CustomProvider();
-
-/** 判断模型名是否属于自定义配置模型 */
-export function isCustomModel(model: string): boolean {
-  return customProvider.ownsModel(model);
-}

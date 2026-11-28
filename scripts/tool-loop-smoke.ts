@@ -44,8 +44,6 @@ function fakeProvider(scripted: (StreamDelta[] | Error)[]): {
   const provider: LLMProvider = {
     name: 'custom',
     displayName: 'FakeProvider',
-    complete: async () => '',
-    listModels: async () => [],
     probe: async () => ({ status: 'unconfigured', models: [], source: 'none' }),
     ownsModel: () => true,
     isAvailable: () => true,

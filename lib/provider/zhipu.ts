@@ -19,9 +19,10 @@ import { OpenAICompatProvider } from "./openaiCompat";
 
 /** 智谱 API Key（.env.local 中配置，为空则视为不可用） */
 const ZHIPU_API_KEY = process.env.ZHIPU_API_KEY || "";
+/** 智谱默认端点（OCR / TTS 的上游代理共用同一字面量，经此导出避免三处漂移） */
+export const ZHIPU_DEFAULT_BASE_URL = "https://open.bigmodel.cn/api/paas/v4";
 /** 智谱 OpenAI Chat Completion 兼容端点 */
-const ZHIPU_BASE_URL =
-  process.env.ZHIPU_BASE_URL || "https://open.bigmodel.cn/api/paas/v4";
+const ZHIPU_BASE_URL = process.env.ZHIPU_BASE_URL || ZHIPU_DEFAULT_BASE_URL;
 /** 智谱首选模型（可选，参与路由归属；是否出现在下拉由目录决定） */
 const ZHIPU_MODEL = process.env.ZHIPU_MODEL || "";
 
@@ -47,11 +48,6 @@ const ZHIPU_MODEL_NAMES = ZHIPU_CATALOG.map((m) => m.name);
 const ZHIPU_VISION_MODELS = new Set(
   ZHIPU_CATALOG.filter((m) => m.vision).map((m) => m.name)
 );
-
-/** 配置了 key 才认为智谱可用 */
-export function zhipuAvailable(): boolean {
-  return Boolean(ZHIPU_API_KEY);
-}
 
 export class ZhipuProvider extends OpenAICompatProvider {
   constructor() {
@@ -83,8 +79,3 @@ export class ZhipuProvider extends OpenAICompatProvider {
 
 /** 单例导出 */
 export const zhipuProvider = new ZhipuProvider();
-
-/** 判断模型名是否属于智谱官方/配置模型 */
-export function isZhipuModel(model: string): boolean {
-  return zhipuProvider.ownsModel(model);
-}
