@@ -35,9 +35,15 @@ describe('NativeAdapter 思考回传', () => {
     const adapter = new NativeAdapter();
     const reasons: string[] = [];
     const contents: string[] = [];
-    const result = await adapter.processStream(streamOf(toolCallDeltas), (c) => contents.push(c), (r) =>
-      reasons.push(r)
-    );
+    const gen = adapter.processStream(streamOf(toolCallDeltas));
+    let step = await gen.next();
+    while (!step.done) {
+      const ev = step.value;
+      if (ev.type === 'content') contents.push(ev.delta);
+      if (ev.type === 'reasoning') reasons.push(ev.delta);
+      step = await gen.next();
+    }
+    const result = step.value;
     expect(contents).toEqual(['答案正文']);
     expect(reasons).toEqual(['先想', '再想']);
     expect(result.reasoning).toBe('先想再想');

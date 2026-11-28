@@ -33,6 +33,26 @@ async function* mockStream(deltas: StreamDelta[]): AsyncGenerator<StreamDelta> {
   }
 }
 
+/** 辅助：按 generator 契约消费 processStream——收集 content 事件，返回解析结果 */
+async function runAdapter(
+  adapter: {
+    processStream(
+      stream: AsyncGenerator<StreamDelta>
+    ): AsyncGenerator<import('../lib/tools/types.ts').ToolLoopEvent, import('../lib/tools/types.ts').ExtractedToolCalls>;
+  },
+  deltas: StreamDelta[]
+): Promise<{ contentOut: string; res: import('../lib/tools/types.ts').ExtractedToolCalls }> {
+  let contentOut = '';
+  const gen = adapter.processStream(mockStream(deltas));
+  let step = await gen.next();
+  while (!step.done) {
+    const ev = step.value;
+    if (ev.type === 'content') contentOut += ev.delta;
+    step = await gen.next();
+  }
+  return { contentOut, res: step.value };
+}
+
 async function testNativeParse() {
   console.log('\n[1] Native 增量流解析');
   const adapter = new NativeAdapter();
@@ -41,12 +61,7 @@ async function testNativeParse() {
     { toolCall: { index: 0, id: 'call_1', name: 'ask_user', argumentsDelta: '{"quest' } },
     { toolCall: { index: 0, argumentsDelta: 'ion": "你好吗"}' } },
   ];
-  let contentOut = '';
-  const res = await adapter.processStream(
-    mockStream(deltas),
-    (d) => (contentOut += d),
-    () => {}
-  );
+  const { contentOut, res } = await runAdapter(adapter, deltas);
   assert(contentOut === '让我查一下。', 'content 正常透传');
   assert(res.calls.length === 1, '提取出 1 个调用');
   assert(res.calls[0].name === 'ask_user', 'name 正确');
@@ -137,12 +152,7 @@ async function testTextStreamNormal() {
   console.log('\n[3] Text 流式正常输出');
   const adapter = new TextAdapter();
   const deltas: StreamDelta[] = [{ content: '这是一' }, { content: '个回答。' }];
-  let contentOut = '';
-  const res = await adapter.processStream(
-    mockStream(deltas),
-    (d) => (contentOut += d),
-    () => {}
-  );
+  const { contentOut, res } = await runAdapter(adapter, deltas);
   assert(contentOut === '这是一个回答。', '内容完整透传');
   assert(res.calls.length === 0, '无工具调用');
 }
@@ -155,12 +165,7 @@ async function testTextStreamTool() {
     { content: '{"tool": "ask_user", "arguments": {"question": "为什么？"}}\n' },
     { content: '```' },
   ];
-  let contentOut = '';
-  const res = await adapter.processStream(
-    mockStream(deltas),
-    (d) => (contentOut += d),
-    () => {}
-  );
+  const { contentOut, res } = await runAdapter(adapter, deltas);
   assert(contentOut === '', '围栏内容不被透传');
   assert(res.calls.length === 1, '提取出 1 个调用');
   assert(res.calls[0].name === 'ask_user', 'name 正确');
@@ -172,12 +177,7 @@ async function testTextStreamFallback() {
   const adapter = new TextAdapter();
   // 以 { 开头，但不是合法 JSON，或者是普通文本里的代码块
   const deltas: StreamDelta[] = [{ content: '{ 这是一个' }, { content: '普通的开头 }' }];
-  let contentOut = '';
-  const res = await adapter.processStream(
-    mockStream(deltas),
-    (d) => (contentOut += d),
-    () => {}
-  );
+  const { contentOut, res } = await runAdapter(adapter, deltas);
   assert(contentOut === '', '解析失败时不回吐正文（由 loop 重试/兜底）');
   assert(res.parseError !== undefined, '返回 parseError 供 loop 裁决');
   assert(res.calls.length === 0, '无工具调用');

@@ -10,10 +10,8 @@ import type {
   ExtractedToolCalls,
   ToolDefinition,
   ToolInvocation,
+  ToolLoopEvent,
 } from '../types.ts';
-
-export type ContentCallback = (delta: string) => void;
-export type ReasoningCallback = (delta: string) => void;
 
 export interface ToolAdapter {
   /**
@@ -31,15 +29,15 @@ export interface ToolAdapter {
   ): CompleteOptions;
 
   /**
-   * 消费流式响应。
-   * 在遍历流的过程中透传 content 与 reasoning 增量；
-   * 若流中包含工具调用，则累积并解析为统一格式返回。
+   * 消费流式响应（AsyncGenerator 契约）：
+   * 逐段 yield content / reasoning 事件（loop 直接转发给调用方），
+   * 流结束时 return 统一解析结果（ExtractedToolCalls）——loop 以
+   * `const calls = yield* adapter.processStream(stream)` 同时拿到事件与结果，
+   * 无需回调→队列→Promise 的桥接层。
    */
   processStream(
-    stream: AsyncGenerator<StreamDelta>,
-    onContent: ContentCallback,
-    onReasoning: ReasoningCallback
-  ): Promise<ExtractedToolCalls>;
+    stream: AsyncGenerator<StreamDelta>
+  ): AsyncGenerator<ToolLoopEvent, ExtractedToolCalls>;
 
   /**
    * 将本轮发起的工具调用与执行结果拼回历史消息。
