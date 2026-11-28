@@ -22,21 +22,21 @@ import {
   buildGroupDiagnosePrompt,
   buildSplitPrompt,
   buildSummaryPrompt,
+} from '@/lib/diagnose/prompts';
+import {
   classifyQuestions,
-  parseJsonLoose,
   parseSplitResultDetailed,
   type PaperQuestion,
   type SplitFailureReason,
 } from '@/lib/diagnose/paper';
+import { parseJsonLoose } from '@/lib/util/json';
 import { runMockPaper } from '@/lib/mock/paper';
 import { isBlockedSignal } from '@/lib/safety/block-detect';
-import { getModelList, resolveProvider } from '@/lib/provider';
+import { acceptsImagesFor, resolveChatTarget } from '@/lib/provider';
 import { UpstreamContentBlockedError } from '@/lib/provider/errors';
-import type { LLMProvider, ProviderMessage } from '@/lib/provider/types';
-import {
-  buildDiagnosisResult,
-  parseSubmission,
-} from '@/lib/diagnose/runtime';
+import type { ProviderMessage } from '@/lib/provider/types';
+import { buildDiagnosisResult } from '@/lib/diagnose/runtime';
+import { parseSubmission } from '@/lib/diagnose/submission-parse';
 import { deriveCompleteness } from '@/lib/diagnose/completeness';
 import type { DiagnosisResult } from '@/lib/diagnose/types';
 import { CONTENT_BLOCKED_MESSAGE } from '@/lib/safety/messages';
@@ -48,7 +48,9 @@ import {
   readJsonBody,
   sse,
   SSE_HEADERS,
+  type SseErrorCode,
 } from '@/lib/sse';
+import { logAccess } from '@/lib/log/access-log';
 
 /**
  * 切题失败文案：按失败原因分层。只有真正的版面问题才提「模糊/过密」，
@@ -76,6 +78,7 @@ interface GroupConclusion {
 
 export async function POST(request: Request) {
   const clientId = readClientId(request);
+  logAccess({ route: '/api/diagnose-paper', action: 'paper', clientId });
   console.log(`[paper] client=${clientId}`);
   type PaperBody = { model?: unknown; attachments?: unknown; user?: unknown };
   const parsedBody = await readJsonBody<PaperBody>(request);
@@ -92,7 +95,7 @@ export async function POST(request: Request) {
        * 标为已中断，不再让「切题中…」一直挂着；再发 error。凡是 error 终止都必须走这里。
        */
       const fail = (
-        code: string,
+        code: SseErrorCode,
         error: string,
         stageLabel: string,
         errorExtra?: Record<string, unknown>,
@@ -112,24 +115,28 @@ export async function POST(request: Request) {
           return;
         }
 
-        // 模型解析：与 /api/chat 同一套路（请求指定优先，否则首个可用；无静默回落）
-        const list = await getModelList();
-        const requested = typeof body.model === 'string' ? body.model.trim() : '';
-        const model = requested || list.models[0]?.name;
-        if (!model) {
-          fail('no_model', list.message ?? '未配置任何可用模型。', '未开始');
+        // 模型预检：与 /api/chat 共用 resolveChatTarget（请求指定优先，否则首个可用；
+        // 无静默回落）。此前本路由把「Provider 配置不全」并进 invalid_model，与 chat 的
+        // unconfigured 口径漂移，现按统一判别联合透传
+        const target = await resolveChatTarget(
+          typeof body.model === 'string' ? body.model.trim() : undefined,
+        );
+        if (!target.ok) {
+          fail(
+            target.kind,
+            target.message,
+            '未开始',
+            target.kind === 'invalid_model'
+              ? { model: target.model, available: target.available }
+              : target.kind === 'unconfigured'
+                ? { model: target.model, provider: target.providerName }
+                : undefined,
+          );
           return;
         }
-        const target = resolveProvider(model);
-        if (!target || !target.provider.isAvailable()) {
-          fail('invalid_model', `模型「${model}」不可用，请检查 Provider 配置。`, '未开始');
-          return;
-        }
-        const provider: LLMProvider = target.provider;
+        const { model, provider } = target;
         const user = typeof body.user === 'string' && body.user.length <= 64 ? body.user : undefined;
-        const allowImages = provider.modelAcceptsImages
-          ? provider.modelAcceptsImages(model)
-          : provider.acceptsImages !== false;
+        const allowImages = acceptsImagesFor(provider, model);
 
         const imageMode = resolveAssembleImageMode(attachments, allowImages);
         const assembled = assembleDiagnoseMessage(attachments, { imageMode });
