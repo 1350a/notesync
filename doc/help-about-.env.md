@@ -72,6 +72,12 @@ DeepSeek 服务端内容安全审核（仅对 DeepSeek 生效）。填 `high` �
 - `TRIM_BUDGET_CHARS` 会话过长时保留多少字的最近上下文（字符数），默认 `24000` 。 `0` 表示不裁剪。
 - `USER_FIELD_ENABLED` 标识用户id的，不想用可以改为 `0`
 
+### 服务端访问日志
+
+- `ACCESS_LOG` 访问日志开关，默认开启：每个 API 请求一行 JSON 追加写入 `logs/access.log`
+  （记录时间、路由、动作、匿名客户端标识，供本地运维回看「谁访问了服务、调用了什么」）。
+  不想落盘可改为 `0` 关闭；`logs/` 目录已列入 `.gitignore`，不会进版本库。
+
 ### 本地资产
 
 - `HF_MIRROR`

@@ -51,66 +51,86 @@ interface SwitchSpec {
   name: string;
   /** 代码明确认可的写法（大小写敏感，与各处 `===` 比较保持一致） */
   accepted: readonly string[];
-  /** 填错值时实际落到的方向 */
+  /** 填错值时实际落到的方向（必须与实际判定一致——判定改动时同步这里） */
   actual: string;
   /** 落到该方向的后果 */
   impact: string;
+  /** 实际判定代码的位置（spec 与逻辑同源的锚点，改判定先看这里） */
+  judgedAt: string;
 }
 
 const SWITCH_SPECS: readonly SwitchSpec[] = [
   {
     name: 'TOOLS_ENABLED',
     accepted: ['true', 'false'],
-    actual: '开启（工具照常执行）',
+    // 实际判定是 `!== 'false'`：任何非 false 值（含笔误）都开启
+    actual: '开启（工具照常执行，判定为 !== "false"）',
     impact: '想关掉工具调用时写错会静默无效',
+    judgedAt: 'lib/chat/runtime.ts runChatStream',
   },
   {
     name: 'USER_FIELD_ENABLED',
     accepted: ['0', '1'],
     actual: '开启（随请求透传 user 字段）',
     impact: '写错关不掉，仅多透传一个字段',
+    judgedAt: 'lib/provider/openaiCompat.ts buildBody',
   },
   {
     name: 'CUSTOM_ALLOW_IMAGES',
     accepted: ['0', '1'],
     actual: '关闭（图片改走本地 OCR 转文字）',
     impact: '真多模态端点会白白丢掉原图',
+    judgedAt: 'lib/provider/custom.ts CUSTOM_ALLOW_IMAGES',
   },
   {
     name: 'MOCK_MODEL',
     accepted: ['0', '1'],
     actual: '关闭（真实调用上游模型）',
     impact: '以为在 mock 联调，实际会消耗额度',
+    judgedAt: 'app/api/chat/route.ts 与 app/api/diagnose-paper/route.ts',
   },
   {
     name: 'MOCK_OCR',
     accepted: ['0', '1'],
     actual: '关闭（真实调用云端 OCR）',
     impact: '以为在 mock 联调，实际会消耗额度',
+    judgedAt: 'app/api/ocr/route.ts',
   },
   {
     name: 'MOCK_PARSE_DOC',
     accepted: ['0', '1'],
     actual: '关闭（真实走文档解析链路）',
     impact: '以为在 mock 联调，实际走真实链路',
+    judgedAt: 'app/api/parse-doc/route.ts',
   },
   {
     name: 'MOCK_IMAGE_MODE',
     accepted: ['', 'text-only'],
     actual: '自动（按模型能力决定）',
     impact: '想锁定纯文本链路时写错会退回自动',
+    judgedAt: 'lib/ocr/image-handling.ts',
   },
   {
     name: 'CUSTOM_TOOL_MODE',
     accepted: ['native', 'text'],
-    actual: 'native（原生 tools 字段）',
+    // 实际判定是 `=== 'text'`：仅 text 降级，其余（含笔误）都按 native
+    actual: 'native（原生 tools 字段，判定为 === "text" 才降级）',
     impact: '不支持 tools 的端点会拿不到工具调用',
+    judgedAt: 'lib/chat/runtime.ts runChatStream',
   },
   {
     name: 'DEEPSEEK_SAFETY_CHECK',
     accepted: ['high', 'low', 'off'],
     actual: '关闭（不发送 safety_check，行为与不传一致）',
     impact: '想开启 DeepSeek 服务端内容安全审核时写错会静默不生效',
+    judgedAt: 'lib/provider/deepseek.ts resolveSafetyCheck',
+  },
+  {
+    name: 'ACCESS_LOG',
+    accepted: ['0'],
+    actual: '开启（访问记录照常写入 logs/access.log，判定为 === "0" 才关闭）',
+    impact: '以为关掉了访问日志，实际每条请求仍在落盘',
+    judgedAt: 'lib/log/access-log.ts logAccess',
   },
 ];
 
