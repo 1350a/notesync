@@ -362,19 +362,25 @@ export function redactTraceForExport(trace: Trace): Trace {
   return redactExportValue(trace) as Trace;
 }
 
-/** 导出 payload（脱敏后的副本，`null, 2` 美化） */
+/**
+ * 导出 payload：jsonl 逐行格式（一行一条脱敏后的 trace，无逗号/无外层包装）。
+ * 对话与工具调用轨迹是逐事件追加的时间线，jsonl 可按行 grep/流式消费、
+ * 天然适合 AI 轨迹的增量阅读（2026-11-28 自 pretty JSON 数组改格）。
+ */
 export function buildTraceExportPayload(traces: Trace[]): string {
-  return JSON.stringify(traces.map(redactTraceForExport), null, 2);
+  return traces
+    .map((trace) => JSON.stringify(redactTraceForExport(trace)))
+    .join('\n');
 }
 
-/** 导出为可下载的 JSON 文件（设置页入口） */
+/** 导出为可下载的 jsonl 文件（设置页入口，仅在用户主动导出时生成） */
 export function downloadTraces(): void {
   const traces = loadTraces();
-  const blob = new Blob([buildTraceExportPayload(traces)], { type: 'application/json' });
+  const blob = new Blob([buildTraceExportPayload(traces)], { type: 'application/x-ndjson' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `notesync-trace-${new Date().toISOString().slice(0, 19).replaceAll(':', '-')}.json`;
+  a.download = `notesync-trace-${new Date().toISOString().slice(0, 19).replaceAll(':', '-')}.jsonl`;
   a.click();
   URL.revokeObjectURL(url);
 }
