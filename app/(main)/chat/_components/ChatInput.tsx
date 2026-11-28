@@ -1,24 +1,17 @@
 'use client';
 
 import ModelSelect from '@/components/ModelSelect';
-import AiGeneratedNotice from '@/components/chat/AiGeneratedNotice';
+import AiGeneratedNotice from './AiGeneratedNotice';
+import AttachmentPicker from './AttachmentPicker';
+import AttachmentPreview from './AttachmentPreview';
+import OcrConfirmPanel, { type OcrDraft } from './OcrConfirmPanel';
 import UploadPrivacyNotice from '@/components/upload/UploadPrivacyNotice';
 import { Button } from '@/components/ui/button';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import type { SendOptions } from '@/hooks/useChat';
 import { filePrivacyDetail, imagePrivacyDetail } from '@/lib/ui/notices';
-import { MAX_TEXT_FILE_CHARS, type ChatTextFile } from '@/lib/chat/messages';
-import { decodeTextBuffer } from '@/lib/intake/decode-text';
-import {
-  detectIntake,
-  FILE_ACCEPT,
-  FILE_ACCEPT_NO_IMAGE,
-  type OfficeFormat,
-} from '@/lib/intake/detect';
-import { extractImageIntake } from '@/lib/intake/extract-image';
-import { extractOfficeText } from '@/lib/intake/extract-office';
-import { extractPdfText } from '@/lib/intake/extract-pdf';
-import { parseDocViaServer } from '@/lib/intake/parse-doc-client';
+import { type ChatTextFile } from '@/lib/chat/messages';
+import { ingestFile, ingestImageFile } from '@/lib/intake/ingest';
 import { THINKING_EFFORTS, thinkingOffMeansDisabled, type OcrEngine, type ThinkingEffort } from '@/lib/settings/types';
 import { useSettingsStore } from '@/store/useSettingsStore';
 import {
@@ -61,8 +54,8 @@ export interface ChatInputProps {
   diagnosisActive?: boolean;
 }
 
-/** OCR 低置信线（0~100，tesseract 口径；A 级假设实测可调）：低于此值确认面板强制标红 */
-const OCR_LOW_CONFIDENCE = 60;
+/** 输入区自动高度的上限（px）：超过才内部滚动（注释曾写「例如 250px」与实际不符，2026-11-28 修正） */
+const TEXTAREA_MAX_HEIGHT_PX = 226;
 
 const THINKING_LABEL: Record<ThinkingEffort, string> = {
   off: '关闭',
@@ -106,12 +99,6 @@ function ThinkingEffortSelect({
   );
 }
 
-/** OCR 回显确认草稿：识别文本可编辑，确认后才随消息上行（diagnosis-model.md §1.3） */
-interface OcrDraft {
-  texts: string[];
-  confidences: (number | null)[];
-}
-
 export default function ChatInput({
   onSend,
   onStop,
@@ -130,21 +117,11 @@ export default function ChatInput({
   const [files, setFiles] = useState<ChatTextFile[]>([]);
   const [hint, setHint] = useState('');
   const hintTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  /** 移动端相册选图入口（accept=image/* 无 capture，直进照片选择器，doc/file-intake.md §9） */
-  const galleryInputRef = useRef<HTMLInputElement>(null);
-  /** 移动端快速拍照入口（capture 属性直调系统相机，doc/file-intake.md §9） */
-  const cameraInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // 触屏（虚拟键盘）Enter 应为换行，发送只靠按钮，避免选字回车误发（doc/mobile-ux.md §4）
   const isCoarsePointer = useMediaQuery('(pointer: coarse)');
   /** OCR 进行中进度；非 null 时阻断重复发送 */
   const [ocrBusy, setOcrBusy] = useState<{ done: number; total: number } | null>(null);
-  /**
-   * 移动端附件方式列表（doc/file-intake.md §9）：触屏点附件按钮就地展开「文件/拍照」
-   * 列表（列表式非弹窗）；桌面点按钮直开文件选择，该状态不参与
-   */
-  const [pickerOpen, setPickerOpen] = useState(false);
   /**
    * 首次选文件是否已给过隐私提醒（本次会话一次即可）。
    * 用 ref 不用 state：提醒内容是「一次性告知」，不需要驱动任何渲染分支，
@@ -176,12 +153,6 @@ export default function ChatInput({
     hintTimer.current = setTimeout(() => setHint(''), 4000);
   };
 
-  /** 附件入口：桌面直开文件选择；触屏展开列表式三选项（file-intake.md §9） */
-  const openPicker = () => {
-    if (isCoarsePointer) setPickerOpen((v) => !v);
-    else fileInputRef.current?.click();
-  };
-
   // 自动调整高度的核心逻辑
   useEffect(() => {
     if (textareaRef.current) {
@@ -189,8 +160,8 @@ export default function ChatInput({
       textareaRef.current.style.height = 'auto';
       const scrollHeight = textareaRef.current.scrollHeight;
 
-      // 2. 设定最大高度（例如 250px，超过才出现滚动条）
-      const maxHeight = 226;
+      // 2. 设定最大高度，超过才出现滚动条
+      const maxHeight = TEXTAREA_MAX_HEIGHT_PX;
 
       if (scrollHeight <= maxHeight) {
         // 如果没有超过最大值，高度等于内容高度
@@ -203,125 +174,31 @@ export default function ChatInput({
     }
   }, [input]);
 
-  /** 图片：走 intake 规范化（heic 三级阶梯 / 缩放 / 格式转换，doc/file-intake.md §5~§6） */
-  const addImageFile = async (file: File) => {
-    const result = await extractImageIntake(file);
-    if (!result.ok) {
-      pushHint(`${file.name}：${result.reason}`);
-      return;
-    }
-    setImages((prev) => [...prev, result.dataUrl]);
-    if (result.format !== result.originalFormat) {
-      pushHint(
-        `${file.name}：${result.originalFormat.toUpperCase()} 已转为 ${result.format.toUpperCase()} 后添加`
-      );
-    } else if (result.resized) {
-      pushHint(`${file.name} 尺寸较大，已压缩后添加`);
-    }
+  /** 五类文件的读取/规范化/截断/提示在 lib/intake/ingest.ts，这里只接预览与提示 */
+  const ingestHooks = {
+    onHint: pushHint,
+    onImage: (dataUrl: string) => setImages((prev) => [...prev, dataUrl]),
+    onFileText: (entry: { name: string; text: string }) => setFiles((prev) => [...prev, entry]),
   };
 
-  /** 纯文本文件：编码探测后读出字符串随消息上行（doc/file-intake.md §4），由服务端拼进正文 */
-  const readTextFile = async (file: File) => {
-    try {
-      const decoded = decodeTextBuffer(await file.arrayBuffer());
-      if (!decoded.ok) {
-        pushHint(`${file.name}：${decoded.reason}`);
-        return;
-      }
-      const text = decoded.text;
-      if (!text.trim()) {
-        pushHint(`${file.name} 是空文件，已跳过`);
-        return;
-      }
-      const truncated = text.length > MAX_TEXT_FILE_CHARS;
-      setFiles((prev) => [
-        ...prev,
-        { name: file.name, text: truncated ? text.slice(0, MAX_TEXT_FILE_CHARS) : text },
-      ]);
-      if (truncated) pushHint(`${file.name} 超过 ${MAX_TEXT_FILE_CHARS} 字符，已截断后添加`);
-    } catch {
-      pushHint(`读取 ${file.name} 失败，请重试`);
-    }
-  };
-
-  /** Office 文档：客户端解析成文本随消息上行（docx/pptx/xlsx/xls，doc/file-intake.md §7） */
-  const addOfficeFile = async (file: File, format: OfficeFormat) => {
-    const result = await extractOfficeText(file, format, MAX_TEXT_FILE_CHARS);
-    if (!result.text.trim()) {
-      pushHint(`${file.name}：${result.warning ?? '未提取到内容'}`);
-      return;
-    }
-    setFiles((prev) => [...prev, { name: file.name, text: result.text }]);
-    if (result.warning) pushHint(`${file.name}：${result.warning}`);
-  };
-
-  /** .doc：浏览器无法解析，上传至自有服务端解析（UI 明示，doc/file-intake.md §1/§8） */
-  const addDocFile = async (file: File) => {
-    pushHint(`${file.name}：doc 需上传服务器解析，处理中…`);
-    const result = await parseDocViaServer(file);
-    if (!result.ok) {
-      pushHint(`${file.name}：${result.reason}`);
-      return;
-    }
-    if (!result.text.trim()) {
-      pushHint(`${file.name}：服务端未提取到文字内容`);
-      return;
-    }
-    const truncated = result.text.length > MAX_TEXT_FILE_CHARS;
-    setFiles((prev) => [
-      ...prev,
-      { name: file.name, text: truncated ? result.text.slice(0, MAX_TEXT_FILE_CHARS) : result.text },
-    ]);
-    if (truncated) pushHint(`${file.name} 超过 ${MAX_TEXT_FILE_CHARS} 字符，已截断后添加`);
-  };
-
-  /** PDF：与诊断页共用文字层提取（80 页上限，doc/file-intake.md §7）；扫描件无文字层 */
-  const addPdfFile = async (file: File) => {
-    try {
-      const text = await extractPdfText(file, MAX_TEXT_FILE_CHARS);
-      if (!text.trim()) {
-        pushHint(`${file.name}：未提取到文字，可能是扫描件 PDF，请截图后按图片上传`);
-        return;
-      }
-      setFiles((prev) => [...prev, { name: file.name, text }]);
-    } catch {
-      pushHint(`${file.name}：PDF 解析失败，请重试或截图后按图片上传`);
-    }
-  };
-
-  /** 统一分发：魔数判定优先（iOS 相册 HEIC 转码后扩展名会说谎），doc/file-intake.md §3 */
-  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const picked = e.target.files ? Array.from(e.target.files) : [];
-    if (fileInputRef.current) fileInputRef.current.value = '';
-    for (const file of picked) {
-      const detected = await detectIntake(file);
+  /** 统一分发（魔数判定在 ingest.ts），首传一次性隐私提醒留在组件（要读 imageMode/ocrEngine） */
+  const handleFileSelect = async (files: File[]) => {
+    for (const file of files) {
       /**
        * 首次选文件的一次性隐私提醒（按实际类型给具体去向，doc/file-intake.md §1 隐私口径）。
        * 只给一次：常驻行（UploadPrivacyNotice）负责长期可见，这里补「详细三点说明」，
        * 每次上传都弹会变成打断式弹窗，反而被用户无视。
        */
-      if (!privacyNotified.current) {
-        privacyNotified.current = true;
-        pushHint(
-          detected.category === 'image'
-            ? imagePrivacyDetail(imageMode, ocrEngine)
-            : filePrivacyDetail(detected.category === 'doc' ? 'doc' : 'other'),
-        );
-      }
-      if (detected.category === 'image') {
-        await addImageFile(file);
-      } else if (detected.category === 'text') {
-        await readTextFile(file);
-      } else if (detected.category === 'office') {
-        // category === 'office' 时 format 必为 OFFICE_EXTENSIONS 之一（detect 的出口约定）
-        await addOfficeFile(file, detected.format as OfficeFormat);
-      } else if (detected.category === 'doc') {
-        await addDocFile(file);
-      } else if (detected.category === 'pdf') {
-        await addPdfFile(file);
-      } else {
-        pushHint(`${file.name}：${detected.reason ?? '不支持的文件类型'}`);
-      }
+      await ingestFile(file, ingestHooks, (category) => {
+        if (!privacyNotified.current) {
+          privacyNotified.current = true;
+          pushHint(
+            category === 'image'
+              ? imagePrivacyDetail(imageMode, ocrEngine)
+              : filePrivacyDetail(category === 'doc' ? 'doc' : 'other'),
+          );
+        }
+      });
     }
   };
 
@@ -336,7 +213,7 @@ export default function ChatInput({
           privacyNotified.current = true;
           pushHint(imagePrivacyDetail(imageMode, ocrEngine));
         }
-        if (file) void addImageFile(file);
+        if (file) void ingestImageFile(file, ingestHooks);
       }
     }
   };
@@ -425,117 +302,36 @@ export default function ChatInput({
     });
   };
 
+  // 停止/发送两分支的思考强度档 props 完全一致，提到三元外只声明一次
+  const effortSelect = (
+    <ThinkingEffortSelect
+      value={thinkingEffort}
+      onChange={setThinkingEffort}
+      disabled={loading || ocrBusy !== null}
+      offMeansDisabled={offMeansDisabled}
+    />
+  );
+
   return (
     <div className="mx-auto flex flex-col gap-2 max-w-3xl w-full">
       {/* 附件预览区：图片缩略图 + 文本文件 chip */}
-      {(images.length > 0 || files.length > 0) && (
-        <div className="flex flex-wrap items-center gap-2 px-2">
-          {images.map((img, idx) => (
-            <div key={`img-${idx}`} className="relative group">
-              {/* 预览图是 FileReader 读出的 data URL：next/image 的优化器只接可路由的 URL，
-                  data URL 属于内联 src，会被判为非法并报错；且缩略图固定 64px，无优化收益 */}
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={img}
-                alt="preview"
-                className="h-16 w-16 object-cover rounded-lg border border-border shadow-sm"
-              />
-              {/* 删除按钮常显：hover 驱动在触屏上永远不可见（doc/mobile-ux.md §4） */}
-              <button
-                onClick={() => removeImage(idx)}
-                className="absolute -top-2 -right-2 bg-red-500 text-white rounded-full w-5 h-5 flex items-center justify-center text-xs hover:bg-red-600 touch:h-6 touch:w-6 touch:text-sm transition-colors"
-              >
-                ✕
-              </button>
-            </div>
-          ))}
-          {files.map((file, idx) => (
-            <div
-              key={`file-${idx}`}
-              className="relative group flex items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2 py-1.5 text-xs"
-              title={`${file.name}（${file.text.length} 字符）`}
-            >
-              <svg className="w-3.5 h-3.5 shrink-0 text-muted-foreground" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5l5 5v11a2 2 0 01-2 2z"
-                />
-              </svg>
-              <span className="max-w-[140px] truncate">{file.name}</span>
-              <span className="shrink-0 text-[10px] text-muted-foreground">
-                {file.text.length >= 1000
-                  ? `${(file.text.length / 1000).toFixed(1)}k`
-                  : file.text.length}
-                字符
-              </span>
-              <button
-                onClick={() => removeFile(idx)}
-                className="text-muted-foreground hover:text-red-500 transition-colors"
-                aria-label={`移除 ${file.name}`}
-              >
-                ✕
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+      <AttachmentPreview
+        images={images}
+        files={files}
+        onRemoveImage={removeImage}
+        onRemoveFile={removeFile}
+      />
 
-      {/* OCR 回显确认面板（diagnosis-model.md §1.3）：识别文本先经学生确认/修正才上行，
-          低置信项标红强制核对；触屏可编辑（touch 16px）。
-          标题随引擎切换：云端引擎下图片已出设备，不得保留"未离开设备"陈述（doc/cloud-ocr.md §3） */}
+      {/* OCR 回显确认面板（diagnosis-model.md §1.3）：识别文本先经学生确认/修正才上行 */}
       {ocrDraft && (
-        <div className="mx-1 rounded-xl border border-border bg-muted/30 p-3">
-          <p className="mb-1 text-xs font-medium text-foreground">
-            {ocrEngine === 'cloud'
-              ? '请核对云端识别结果（图片已发送至智谱 OCR）'
-              : '请核对本地识别结果（图片未离开设备）'}
-          </p>
-          <p className="mb-2 text-[11px] text-muted-foreground">
-            识别可能有误{ocrEngine === 'cloud' ? '' : '，低置信已标红'}；可直接改正后发送。
-          </p>
-          {ocrDraft.texts.map((text, i) => {
-            const conf = ocrDraft.confidences[i];
-            const low = conf !== null && conf < OCR_LOW_CONFIDENCE;
-            return (
-              <div key={i} className="mb-2">
-                <p
-                  className={`mb-1 text-[11px] ${
-                    low ? 'font-medium text-red-500' : 'text-muted-foreground'
-                  }`}
-                >
-                  第 {i + 1} 张
-                  {conf !== null ? `（置信度 ${Math.round(conf)}%）` : ''}
-                  {low ? ' · 低置信，请重点核对' : ''}
-                </p>
-                <textarea
-                  value={text}
-                  onChange={(e) => updateDraftText(i, e.target.value)}
-                  rows={Math.min(6, Math.max(2, Math.ceil(text.length / 40)))}
-                  className="w-full resize-y rounded-md border border-border bg-background px-2 py-1.5 text-sm outline-none touch:text-base"
-                />
-              </div>
-            );
-          })}
-          <div className="flex justify-end gap-2">
-            <Button
-              variant="ghost"
-              onClick={() => setOcrDraft(null)}
-              disabled={loading}
-              className="h-8 px-3 text-xs touch:h-11 touch:px-4"
-            >
-              取消
-            </Button>
-            <Button
-              onClick={() => doSend(ocrDraft.texts)}
-              disabled={loading}
-              className="h-8 px-4 text-xs touch:h-11 touch:px-5 bg-foreground text-background hover:bg-foreground/90"
-            >
-              确认发送
-            </Button>
-          </div>
-        </div>
+        <OcrConfirmPanel
+          draft={ocrDraft}
+          engine={ocrEngine}
+          loading={loading}
+          onChangeText={updateDraftText}
+          onCancel={() => setOcrDraft(null)}
+          onConfirm={doSend}
+        />
       )}
 
       {(hint || ocrBusy) && (
@@ -656,109 +452,14 @@ export default function ChatInput({
         {/* 底栏：左侧附件入口，右侧思考强度与发送 */}
         <div className="flex items-center justify-between px-1 pt-1">
           <div className="flex items-center gap-2">
-            {/* 附件入口：桌面直开文件选择；触屏展开列表式三选项（file-intake.md §9）。
-                三个 input 的 accept 互不共用：文件项不含 image/*（避免系统来源选择层），
-                相册/拍照项均为 image/*，后者加 capture 直调相机。input 置于 Button 外层
-                （input 嵌在 button 内属无效嵌套） */}
-            <div className="relative">
-              <input
-                type="file"
-                accept={isCoarsePointer ? FILE_ACCEPT_NO_IMAGE : FILE_ACCEPT}
-                multiple
-                className="hidden"
-                ref={fileInputRef}
-                onChange={handleFileSelect}
-              />
-              <input
-                type="file"
-                accept="image/*"
-                multiple
-                className="hidden"
-                ref={galleryInputRef}
-                onChange={handleFileSelect}
-              />
-              <input
-                type="file"
-                accept="image/*"
-                capture="environment"
-                className="hidden"
-                ref={cameraInputRef}
-                onChange={handleFileSelect}
-              />
-              <Button
-                variant="ghost"
-                size="icon"
-                className="rounded-full h-8 w-8 text-muted-foreground hover:bg-muted touch:h-11 touch:w-11"
-                onClick={openPicker}
-                disabled={loading}
-                aria-expanded={pickerOpen}
-                title="上传图片、PDF、文本或 Office 文档"
-              >
-                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={2}
-                    d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"
-                  />
-                </svg>
-              </Button>
-              {pickerOpen && (
-                <>
-                  {/* 透明点击层：点列表外任意处收起（无遮罩变暗，保持就地展开观感） */}
-                  <div className="fixed inset-0 z-0" onClick={() => setPickerOpen(false)} />
-                  <div
-                    role="menu"
-                    aria-label="选择上传方式"
-                    className="absolute bottom-full left-0 z-10 mb-2 w-44 overflow-hidden rounded-xl border border-border bg-background py-1 shadow-lg"
-                  >
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setPickerOpen(false);
-                        fileInputRef.current?.click();
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-2.5 text-sm text-foreground hover:bg-muted touch:py-3"
-                    >
-                      <span aria-hidden>📄</span> 选择文件
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setPickerOpen(false);
-                        galleryInputRef.current?.click();
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-2.5 text-sm text-foreground hover:bg-muted touch:py-3"
-                    >
-                      <span aria-hidden>🖼️</span> 从相册选择
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setPickerOpen(false);
-                        cameraInputRef.current?.click();
-                      }}
-                      className="flex w-full items-center gap-2 px-3 py-2.5 text-sm text-foreground hover:bg-muted touch:py-3"
-                    >
-                      <span aria-hidden>📷</span> 拍照
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
+            {/* 附件入口：桌面直开文件选择；触屏展开列表式三选项（file-intake.md §9） */}
+            <AttachmentPicker disabled={loading} isCoarsePointer={isCoarsePointer} onFiles={handleFileSelect} />
           </div>
 
+          {/* 思考强度档在停止/发送两分支的 props 完全一致，见上方 effortSelect */}
           {loading ? (
             <div className="flex items-center gap-2">
-              <ThinkingEffortSelect
-                value={thinkingEffort}
-                onChange={setThinkingEffort}
-                disabled={loading || ocrBusy !== null}
-                offMeansDisabled={offMeansDisabled}
-              />
+              {effortSelect}
               <Button
                 onClick={onStop}
                 variant="destructive"
@@ -769,12 +470,7 @@ export default function ChatInput({
             </div>
           ) : (
             <div className="flex items-center gap-2">
-              <ThinkingEffortSelect
-                value={thinkingEffort}
-                onChange={setThinkingEffort}
-                disabled={loading || ocrBusy !== null}
-                offMeansDisabled={offMeansDisabled}
-              />
+              {effortSelect}
               <Button
                 onClick={() => void handleSend()}
                 disabled={!hasPayload || !selectedModel || ocrBusy !== null}

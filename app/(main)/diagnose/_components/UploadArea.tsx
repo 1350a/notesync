@@ -1,29 +1,23 @@
 'use client';
 
+/**
+ * 诊断页上传区（单题/整卷共用）。
+ * 职责分工：文件行状态域见 use-file-rows.ts，行渲染见 file-row.tsx，
+ * 两条提交编排（paper/single SSE 消费）在本文件模块层，组件本体只做装配与提交入口。
+ */
 import { useEffect, useMemo, useRef, useState } from 'react';
 
+import FileRow from './file-row';
+import PaperResultPanel from './PaperResultPanel';
+import { useFileRows, type Row } from './use-file-rows';
 import ModelSelect from '@/components/ModelSelect';
 import UploadPrivacyNotice from '@/components/upload/UploadPrivacyNotice';
+import { Markdown } from '@/components/ui/markdown';
 import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { useModels } from '@/hooks/useModels';
-import { detectFile } from '@/lib/diagnose/detect';
-import { appendCategoryTag, removeCategoryTag } from '@/lib/diagnose/category-tags';
-import { extractAttachment } from '@/lib/diagnose/extract';
-import { clearPaperReport, loadPaperReport, savePaperReport } from '@/lib/diagnose/paper-cache';
-import type { DiagnoseKind, DiagnosisResult, PaperViewState, ReviseCategory } from '@/lib/diagnose/types';
-import type { OcrEngine } from '@/lib/settings/types';
-import { generateId, getUserId } from '@/lib/client-id';
+import type { DiagnosisResult, PaperViewState } from '@/lib/diagnose/types';
+import { getUserId } from '@/lib/client-id';
 import { FILE_ACCEPT, FILE_ACCEPT_NO_IMAGE } from '@/lib/intake/detect';
-import { filePrivacyDetail } from '@/lib/ui/notices';
-// 单题结果与聊天同为模型输出（受上传文件抽出文本影响），必须走同一套渲染+净化管线，
-// 插件顺序约束见 lib/markdown/sanitize.ts 头注
-import ReactMarkdown from 'react-markdown';
-import rehypeKatex from 'rehype-katex';
-import rehypeRaw from 'rehype-raw';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import { rehypeSanitizeMarkdown } from '@/lib/markdown/sanitize';
-import PaperResultPanel from './PaperResultPanel';
 import {
   convertImagesToTexts,
   mergeOcrText,
@@ -31,73 +25,114 @@ import {
   type ImageSendMode,
 } from '@/lib/ocr/image-handling';
 import { useSettingsStore } from '@/store/useSettingsStore';
+import { clearPaperReport, loadPaperReport, savePaperReport } from '@/lib/diagnose/paper-cache';
+import { filePrivacyDetail } from '@/lib/ui/notices';
+import { consumeSse } from '@/lib/sse';
 
-/** 四类上传标签，顺序与组装锚点一致 */
-const CATEGORIES: { id: ReviseCategory; label: string; color: string }[] = [
-  { id: 'origin', label: '错题原题', color: 'bg-blue-100 text-blue-700 border-blue-200 dark:bg-blue-500/20 dark:text-blue-300 dark:border-blue-500/40' },
-  { id: 'wrong', label: '错误答案', color: 'bg-red-100 text-red-700 border-red-200 dark:bg-red-500/20 dark:text-red-300 dark:border-red-500/40' },
-  { id: 'correct', label: '正确答案', color: 'bg-green-100 text-green-700 border-green-200 dark:bg-green-500/20 dark:text-green-300 dark:border-green-500/40' },
-  { id: 'analysis', label: '标准解析', color: 'bg-purple-100 text-purple-700 border-purple-200 dark:bg-purple-500/20 dark:text-purple-300 dark:border-purple-500/40' },
-];
-
-type RowStatus = 'extracting' | 'ready' | 'failed';
-
-/** 一行 = 一个用户选中的文件，内容在选中后立刻提取，提交时直接用提取结果 */
-interface Row {
-  id: string;
-  name: string;
-  /**
-   * 该文件的全部标签（2026-11-15 起多值）：顺序即用户添加顺序，
-   * 首项为「主标签」，决定服务端组装落在哪个分块；其余标签只写进文件描述行。
-   * 允许为空——服务端 parseAttachments 会兜底为 ['origin']，前端不因此阻断提交。
-   */
-  categories: ReviseCategory[];
-  kind: DiagnoseKind;
-  /** detect 判定是否接得住；false 时不允许提交 */
-  supported: boolean;
-  status: RowStatus;
-  dataUrl?: string;
-  text?: string;
-  /** 降级/拒收原因，直接展示给用户 */
-  warning?: string;
-  /** 提交时对图片行做过 OCR 转写的引擎；上行供服务端组装标签区分口径 */
-  ocrEngine?: OcrEngine;
+/** 提交载荷（两模式共用；categories 数组首项为主标签，空数组由服务端兜底为 ['origin']） */
+interface DiagnosePayload {
+  model: string;
+  attachments: Array<{
+    name: string;
+    categories: string[];
+    dataUrl?: string;
+    text?: string;
+    warning?: string;
+    ocrEngine?: string;
+  }>;
+  user?: string;
 }
 
-/** 逐块消费 SSE，按事件名分发；解析失败的块直接跳过（上游可能下发心跳） */
-async function consumeSse(
-  res: Response,
-  onEvent: (event: string, data: unknown) => void
-): Promise<void> {
-  const reader = res.body?.getReader();
-  if (!reader) throw new Error('响应缺少 body');
-
-  const decoder = new TextDecoder();
-  let buffer = '';
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const chunks = buffer.split('\n\n');
-    buffer = chunks.pop() ?? '';
-
-    for (const chunk of chunks) {
-      const lines = chunk.split('\n');
-      const eventLine = lines.find((line) => line.startsWith('event:'));
-      const dataLine = lines.find((line) => line.startsWith('data:'));
-      if (!eventLine || !dataLine) continue;
-      const event = eventLine.slice(6).trim();
-      try {
-        onEvent(event, JSON.parse(dataLine.slice(5).trim()));
-      } catch {
-        // 非 JSON 数据行忽略，不影响后续事件
-      }
-    }
+/** 本地 OCR 预转换：纯文本模型走图片转文字路径，失败阻断提交（不静默丢内容）。按行 id 回填，重名文件互不影响 */
+async function prepareOcrRows(
+  rows: Row[],
+  ocrEngine: 'cloud' | 'local',
+  onProgress: (p: { done: number; total: number }) => void,
+): Promise<Row[] | { failure: string }> {
+  onProgress({ done: 0, total: rows.length });
+  const ocrResult = await convertImagesToTexts(
+    rows.map((row) => row.dataUrl!),
+    (done, total) => onProgress({ done, total }),
+    ocrEngine
+  );
+  if (ocrResult.failures.length > 0) {
+    // 识别文本是唯一通道：失败阻断提交，由用户决策（doc/browser-local-ocr.md §6.4：
+    // 绝不静默丢图片内容、绝不静默切换引擎；旧混合档"只传原图"分支已随混合档下线）
+    const names = ocrResult.failures.map((f) => rows[f.index].name).join('、');
+    const engineLabel = ocrEngine === 'cloud' ? '云端' : '本地';
+    return {
+      failure: `${engineLabel}OCR未能识别：${names}（${ocrResult.failures[0].reason}）。可移除该文件或在设置中切换识别引擎后重试。`,
+    };
   }
+  const textByRow = new Map(
+    rows.map((row, i) => [row.id, ocrResult.texts[i] as string | null] as const)
+  );
+  return rows.map((row) => {
+    const ocrText = textByRow.get(row.id);
+    if (!ocrText) return row;
+    return {
+      ...row,
+      text: mergeOcrText(row.text, ocrText),
+      // 引擎随附件上行（doc/diagnose-file-intake.md §5）：服务端组装标签
+      // 据此标「云端OCR/本地OCR」，不再写死「本地」
+      ocrEngine,
+      // OCR 路径原图不上行（纯文本附件通道），缩略预览仍在本地保留
+      dataUrl: undefined,
+    };
+  });
+}
+
+/**
+ * 整卷四步流程：消费 paper SSE 逐步驱动视图，返回最终快照供暂存（doc/diagnose-paper.md §8）。
+ * 每个事件都推送新快照（onUpdate），保证步骤/分组结论/汇总正文随流渐进渲染。
+ */
+async function submitPaper(
+  res: Response,
+  hooks: { onUpdate: (snapshot: PaperViewState) => void; onError: (message: string) => void },
+): Promise<PaperViewState> {
+  const view: PaperViewState = { steps: [], results: [], summary: '' };
+  await consumeSse(res.body!, (event, data) => {
+    const p = data as {
+      step?: string;
+      progress?: string;
+      status?: string;
+      result?: DiagnosisResult;
+      questionNumbers?: string[];
+      groupCode?: string;
+      delta?: string;
+      error?: string;
+    };
+    if (event === 'paper_step' && p.step) {
+      const failed = p.status === 'failed';
+      view.steps = [
+        ...view.steps,
+        { text: p.step, progress: p.progress, status: failed ? 'failed' : undefined },
+      ];
+      // 服务端终止步骤（如「切题失败」）：整块进度立刻标为已中断，不留「处理中」观感
+      if (failed) view.interrupted = true;
+      hooks.onUpdate({ ...view });
+    } else if (event === 'diagnosis' && p.result) {
+      view.results = [
+        ...view.results,
+        { result: p.result, questionNumbers: p.questionNumbers ?? [], groupCode: p.groupCode ?? '' },
+      ];
+      hooks.onUpdate({ ...view });
+    } else if (event === 'content' && p.delta) {
+      view.summary += p.delta;
+      hooks.onUpdate({ ...view });
+    } else if (event === 'error') {
+      // 兜底：即便服务端没发终止步骤，error 也是流程终点，不能继续显示为进行中
+      view.interrupted = true;
+      hooks.onUpdate({ ...view });
+      hooks.onError(p.error ?? '整卷诊断失败');
+    }
+  });
+  return view;
 }
 
 export default function UploadArea() {
-  const [rows, setRows] = useState<Row[]>([]);
+  const fileRows = useFileRows();
+  const { rows, readyRows, blockedCount } = fileRows;
   const [isDragging, setIsDragging] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [result, setResult] = useState('');
@@ -134,8 +169,6 @@ export default function UploadArea() {
    * 列表（列表式非弹窗）；桌面点上传区直开文件选择，该状态不参与
    */
   const [pickerOpen, setPickerOpen] = useState(false);
-  /** 正在展开「添加标签」气泡的行 id；null 表示全部收起（一次只开一个） */
-  const [tagPickerRowId, setTagPickerRowId] = useState<string | null>(null);
 
   // 派生选中值：用户手选的仍有效则沿用；否则用设置里的默认模型（也须在列表中）；
   // 再回落到首个可用模型（不保留过期模型名）
@@ -168,91 +201,17 @@ export default function UploadArea() {
     });
   }, []);
 
-  /** 加入文件：先判定类型（魔数嗅探，异步），再把可支持的文件送去提取内容 */
-  const addFiles = async (incoming: File[]) => {
-    const drafts = await Promise.all(
-      incoming.map(async (file) => {
-        const detected = await detectFile(file);
-        const row: Row = {
-          // generateId 带非 secure context 降级：裸调 crypto.randomUUID 在局域网 http 下
-          // 抛 TypeError，且 addFiles 的 rejection 被 handleFileSelect 静默吞掉（2026-11-14）
-          id: generateId(),
-          name: file.name,
-          categories: [],
-          kind: detected.kind,
-          supported: detected.supported,
-          status: detected.supported ? 'extracting' : 'failed',
-          warning: detected.reason,
-        };
-        return { file, detected, row };
-      })
-    );
-
-    setRows((prev) => [...prev, ...drafts.map((d) => d.row)]);
-
-    for (const { file, detected, row } of drafts) {
-      if (!detected.supported) continue;
-      const attachment = await extractAttachment(
-        file,
-        row.categories[0] ?? 'origin',
-        detected.kind,
-        detected.format
-      );
-      const ready = Boolean(attachment.dataUrl || attachment.text);
-      setRows((prev) =>
-        prev.map((item) =>
-          item.id === row.id
-            ? {
-                ...item,
-                dataUrl: attachment.dataUrl,
-                text: attachment.text,
-                warning: attachment.warning,
-                status: ready ? 'ready' : 'failed',
-              }
-            : item
-        )
-      );
-    }
-  };
-
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
-    void addFiles(Array.from(e.dataTransfer.files));
+    void fileRows.addFiles(Array.from(e.dataTransfer.files));
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const picked = e.target.files ? Array.from(e.target.files) : [];
     // 清空 input.value，保证同一个文件可以再次选择触发 onChange
     e.target.value = '';
-    void addFiles(picked);
-  };
-
-  /**
-   * 追加一个标签（多值，不可重复）：
-   * 判重与上限都由 appendCategoryTag 负责，且放在状态更新回调里拿最新数组，
-   * 避免连点或与移除交错时写入重复项。
-   */
-  const addCategory = (id: string, category: ReviseCategory) => {
-    setRows((prev) =>
-      prev.map((row) =>
-        row.id === id ? { ...row, categories: appendCategoryTag(row.categories, category) } : row
-      )
-    );
-    setTagPickerRowId(null);
-  };
-
-  /** 移除一个标签：只删该项，剩余标签保持原顺序（首项被删则下一项递补为主标签） */
-  const removeCategory = (id: string, category: ReviseCategory) => {
-    setRows((prev) =>
-      prev.map((row) =>
-        row.id === id ? { ...row, categories: removeCategoryTag(row.categories, category) } : row
-      )
-    );
-  };
-
-  const removeRow = (id: string) => {
-    setRows((prev) => prev.filter((row) => row.id !== id));
+    void fileRows.addFiles(picked);
   };
 
   /** 上传区入口：桌面直开文件选择；触屏展开列表式三选项（file-intake.md §9） */
@@ -260,9 +219,6 @@ export default function UploadArea() {
     if (isCoarsePointer) setPickerOpen((v) => !v);
     else fileInputRef.current?.click();
   };
-
-  const readyRows = rows.filter((row) => row.supported && (row.dataUrl || row.text));
-  const blockedCount = rows.length - readyRows.length;
 
   /** 提交：把提取结果按四类标签发给诊断端点，服务端负责组装成模型消息。
    *  single → /api/chat（单题对话式）；paper → /api/diagnose-paper（四步整卷流程）。
@@ -276,49 +232,23 @@ export default function UploadArea() {
     setRestoredReport(false);
 
     try {
-      let prepared = readyRows;
       const imageRows = readyRows.filter((row) => row.dataUrl);
       // OCR 转写路径（引擎由 ocr.engine 决定，doc/cloud-ocr.md §6）：仅纯文本模型走到这里，
       // 多模态模型直传原图不经过转写（product-vision.md P4 自动路由）
+      let preparedRows = readyRows;
       if (imageMode === 'ocr-text' && imageRows.length > 0) {
-        setOcrProgress({ done: 0, total: imageRows.length });
-        const ocrResult = await convertImagesToTexts(
-          imageRows.map((row) => row.dataUrl!),
-          (done, total) => setOcrProgress({ done, total }),
-          ocrEngine
-        );
+        const ocr = await prepareOcrRows(imageRows, ocrEngine, setOcrProgress);
         setOcrProgress(null);
-        if (ocrResult.failures.length > 0) {
-          // 识别文本是唯一通道：失败阻断提交，由用户决策（doc/browser-local-ocr.md §6.4：
-          // 绝不静默丢图片内容、绝不静默切换引擎；旧混合档"只传原图"分支已随混合档下线）
-          const names = ocrResult.failures.map((f) => imageRows[f.index].name).join('、');
-          const engineLabel = ocrEngine === 'cloud' ? '云端' : '本地';
-          setError(
-            `${engineLabel}OCR未能识别：${names}（${ocrResult.failures[0].reason}）。可移除该文件或在设置中切换识别引擎后重试。`
-          );
+        if ('failure' in ocr) {
+          setError(ocr.failure);
           return;
         }
-        const textByRow = new Map(
-          imageRows.map((row, i) => [row.id, ocrResult.texts[i] as string | null] as const)
-        );
-        prepared = readyRows.map((row) => {
-          const ocrText = textByRow.get(row.id);
-          if (!ocrText) return row;
-          return {
-            ...row,
-            text: mergeOcrText(row.text, ocrText),
-            // 引擎随附件上行（doc/diagnose-file-intake.md §5）：服务端组装标签
-            // 据此标「云端OCR/本地OCR」，不再写死「本地」
-            ocrEngine,
-            // OCR 路径原图不上行（纯文本附件通道），缩略预览仍在本地保留
-            dataUrl: undefined,
-          };
-        });
+        preparedRows = ocr;
       }
 
-      const payload = {
+      const payload: DiagnosePayload = {
         model: selectedModel,
-        attachments: prepared.map((row) => ({
+        attachments: preparedRows.map((row) => ({
           name: row.name,
           // 多标签契约：数组上行，首项为主标签；空数组由服务端兜底为 ['origin']
           categories: row.categories,
@@ -331,49 +261,13 @@ export default function UploadArea() {
       };
 
       if (mode === 'paper') {
-        const view: PaperViewState = { steps: [], results: [], summary: '' };
         const res = await fetch('/api/diagnose-paper', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         });
         if (!res.ok) throw new Error(`请求失败（HTTP ${res.status}）`);
-        await consumeSse(res, (event, data) => {
-          const p = data as {
-            step?: string;
-            progress?: string;
-            status?: string;
-            result?: DiagnosisResult;
-            questionNumbers?: string[];
-            groupCode?: string;
-            delta?: string;
-            error?: string;
-          };
-          if (event === 'paper_step' && p.step) {
-            const failed = p.status === 'failed';
-            view.steps = [
-              ...view.steps,
-              { text: p.step, progress: p.progress, status: failed ? 'failed' : undefined },
-            ];
-            // 服务端终止步骤（如「切题失败」）：整块进度立刻标为已中断，不留「处理中」观感
-            if (failed) view.interrupted = true;
-            setPaperView({ ...view });
-          } else if (event === 'diagnosis' && p.result) {
-            view.results = [
-              ...view.results,
-              { result: p.result, questionNumbers: p.questionNumbers ?? [], groupCode: p.groupCode ?? '' },
-            ];
-            setPaperView({ ...view });
-          } else if (event === 'content' && p.delta) {
-            view.summary += p.delta;
-            setPaperView({ ...view });
-          } else if (event === 'error') {
-            // 兜底：即便服务端没发终止步骤，error 也是流程终点，不能继续显示为进行中
-            view.interrupted = true;
-            setPaperView({ ...view });
-            setError(p.error ?? '整卷诊断失败');
-          }
-        });
+        const view = await submitPaper(res, { onUpdate: setPaperView, onError: setError });
         // 整卷结束即暂存最终快照（含部分失败的中途态）：刷新/跳走后可回看（doc/diagnose-paper.md §8）
         savePaperReport(view);
         return;
@@ -386,12 +280,12 @@ export default function UploadArea() {
       });
       if (!res.ok) throw new Error(`请求失败（HTTP ${res.status}）`);
 
-      await consumeSse(res, (event, data) => {
-        const payload = data as { delta?: string; error?: string };
-        if (event === 'content' && payload.delta) {
-          setResult((prev) => prev + payload.delta);
+      await consumeSse(res.body!, (event, data) => {
+        const p = data as { delta?: string; error?: string };
+        if (event === 'content' && p.delta) {
+          setResult((prev) => prev + p.delta!);
         } else if (event === 'error') {
-          setError(payload.error ?? '诊断请求失败');
+          setError(p.error ?? '诊断请求失败');
         }
       });
       setResult((prev) => prev || '服务端未返回任何内容，请检查模型配置或稍后重试。');
@@ -589,114 +483,21 @@ export default function UploadArea() {
           <h3 className="font-semibold text-foreground">已上传文件 ({rows.length})</h3>
 
           <div className="space-y-3">
-            {rows.map((row) => {
-              // 已选标签按用户添加顺序展示；首项为主标签（决定服务端分块）
-              const selectedTags = row.categories
-                .map((id) => CATEGORIES.find((item) => item.id === id))
-                .filter((item): item is (typeof CATEGORIES)[number] => Boolean(item));
-              // 气泡只列未选类别，天然避免重复添加
-              const remainingTags = CATEGORIES.filter((item) => !row.categories.includes(item.id));
-              const statusText =
-                row.status === 'extracting'
-                  ? '正在提取内容…'
-                  : row.status === 'ready'
-                    ? row.dataUrl
-                      ? imageMode === 'ocr-text'
-                        ? `图片已就绪（提交时${ocrEngine === 'cloud' ? '云端OCR' : '本地OCR'}转文字）`
-                        : '图片已就绪（原图直传）'
-                      : `文字已提取（${row.text?.length ?? 0} 字符）`
-                    : null;
-              return (
-                <div
-                  key={row.id}
-                  className={`p-3 rounded-xl border ${
-                    row.status === 'failed'
-                      ? 'bg-destructive/10 border-destructive/30'
-                      : 'bg-muted border-border'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3 truncate">
-                      <span className="text-xl">📄</span>
-                      <span className="text-sm text-foreground truncate max-w-50">{row.name}</span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {/* 标签全是中文短词：CJK 可逐字断行，flex 收缩会把整组压成一字宽竖排
-                          （窄屏曾渲染成标签竖排列，2026-11-15）， nowrap 让最小宽度=整词宽 */}
-                      <div className="flex flex-wrap items-center justify-end gap-1.5">
-                        {selectedTags.map((tag) => (
-                          <span
-                            key={tag.id}
-                            className={`inline-flex items-center gap-1 whitespace-nowrap text-xs px-2 py-1 rounded-lg border font-medium ${tag.color}`}
-                          >
-                            {tag.label}
-                            <button
-                              type="button"
-                              onClick={() => removeCategory(row.id, tag.id)}
-                              className="opacity-60 hover:opacity-100 transition-opacity"
-                              title={`移除「${tag.label}」标签`}
-                              aria-label={`移除「${tag.label}」标签`}
-                            >
-                              ✕
-                            </button>
-                          </span>
-                        ))}
-                        {remainingTags.length > 0 && (
-                          <div className="relative">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setTagPickerRowId((prev) => (prev === row.id ? null : row.id))
-                              }
-                              className="whitespace-nowrap text-xs px-2 py-1 rounded-lg border border-dashed border-border text-muted-foreground hover:text-foreground hover:border-foreground/40 transition-colors"
-                              title="给这个文件再加一个标签"
-                              aria-expanded={tagPickerRowId === row.id}
-                            >
-                              + 添加标签
-                            </button>
-                            {tagPickerRowId === row.id && (
-                              <>
-                                {/* 透明点击层：点气泡外任意处收起，避免一直叠压在开始诊断按钮上
-                                    （与上传方式菜单同一手法） */}
-                                <div
-                                  className="fixed inset-0 z-10"
-                                  onClick={() => setTagPickerRowId(null)}
-                                />
-                                <div className="absolute right-0 top-full mt-1 z-20 flex flex-col gap-1 p-1 rounded-lg border border-border bg-background shadow-lg">
-                                  {remainingTags.map((item) => (
-                                    <button
-                                      key={item.id}
-                                      type="button"
-                                      onClick={() => addCategory(row.id, item.id)}
-                                      className={`whitespace-nowrap text-xs px-2 py-1 rounded-md border text-left font-medium ${item.color}`}
-                                    >
-                                      {item.label}
-                                    </button>
-                                  ))}
-                                </div>
-                              </>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                      <button
-                        onClick={() => removeRow(row.id)}
-                        className="text-muted-foreground/70 hover:text-destructive transition-colors p-2"
-                        title="移除文件"
-                      >
-                        ✕
-                      </button>
-                    </div>
-                  </div>
-                  {statusText && (
-                    <p className="mt-2 text-xs text-muted-foreground pl-9">{statusText}</p>
-                  )}
-                  {row.warning && (
-                    <p className="mt-2 text-xs text-destructive pl-9">{row.warning}</p>
-                  )}
-                </div>
-              );
-            })}
+            {rows.map((row) => (
+              <FileRow
+                key={row.id}
+                row={row}
+                imageMode={imageMode}
+                ocrEngine={ocrEngine}
+                tagPickerOpen={fileRows.tagPickerRowId === row.id}
+                onToggleTagPicker={() =>
+                  fileRows.setTagPickerRowId((prev) => (prev === row.id ? null : row.id))
+                }
+                onAddCategory={(category) => fileRows.addCategory(row.id, category)}
+                onRemoveCategory={(category) => fileRows.removeCategory(row.id, category)}
+                onRemove={() => fileRows.removeRow(row.id)}
+              />
+            ))}
           </div>
 
           {blockedCount > 0 && (
@@ -762,12 +563,7 @@ export default function UploadArea() {
           <h3 className="font-semibold text-foreground mb-3">诊断结果</h3>
           {/* 此前是 <pre> 直出，模型输出的 **加粗**、公式等标记原样漏出；与 ChatList 同管线渲染 */}
           <div className="markdown-body text-sm text-foreground">
-            <ReactMarkdown
-              remarkPlugins={[remarkGfm, remarkMath]}
-              rehypePlugins={[rehypeRaw, rehypeSanitizeMarkdown, rehypeKatex]}
-            >
-              {result}
-            </ReactMarkdown>
+            <Markdown>{result}</Markdown>
           </div>
         </div>
       )}

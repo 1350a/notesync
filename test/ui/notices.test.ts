@@ -2,7 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 
-import AiGeneratedNotice from '@/components/chat/AiGeneratedNotice';
+import AiGeneratedNotice from '@/app/(main)/chat/_components/AiGeneratedNotice';
 import { AI_GENERATED_NOTICE } from '@/lib/ui/notices';
 
 /**

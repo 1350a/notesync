@@ -77,7 +77,7 @@ export default function DataSection() {
         hint={`最近 ${traceCount} 次请求的 SSE 事件时间线（本地 trace），排障用`}
       >
         <Button variant="outline" size="sm" onClick={downloadTraces} disabled={traceCount === 0}>
-          导出 JSON
+          导出 JSONL
         </Button>
       </SettingsRow>
       <SettingsRow
