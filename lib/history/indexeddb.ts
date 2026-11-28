@@ -9,22 +9,15 @@
  * 提交，后续 put 会抛 TransactionInactiveError。因此统一「先只读事务取数据，再开写事务」。
  */
 import {
-  applyEviction,
-  collectAttachments,
-  collectImageSlots,
-  dataUrlBytes,
   fillImage,
   mergeExpiredRefs,
-  planEviction,
   planEvictionToFree,
-  refreshMeta,
+  planSessionWrite,
   resolveGlobalAttachmentBudget,
-  resolveSessionAttachmentBudget,
-  stripImageBodies,
   toExpiredRefs,
 } from './contract.ts';
 import { createNoopHistoryStorage } from './memory.ts';
-import { sanitizeExpiredRefs, sanitizeMeta, sanitizeMessages, sanitizeRecord } from './sanitize.ts';
+import { sanitizeMeta, sanitizeRecord } from './sanitize.ts';
 import { normalizeTitle } from './title.ts';
 import {
   HISTORY_DB_NAME,
@@ -32,7 +25,6 @@ import {
   STORE_BLOBS,
   STORE_META,
   STORE_RECORDS,
-  UNTITLED_SESSION,
   parseBlobKey,
 } from './types.ts';
 import type {
@@ -237,59 +229,25 @@ export function createIndexedDbHistoryStorage(): HistoryStorage {
     }
   }
 
-  /** 写入一个会话：附件、消息体、会话头三处同批成功（同事务内不发 await） */
+  /** 写入一个会话：附件、消息体、会话头三处同批成功（同事务内不发 await）。
+   *  淘汰/标题/过期登记的编排统一走 contract.planSessionWrite，这里只做 IO */
   async function writeSession(
     db: IDBDatabase,
     meta: SessionMeta,
     record: SessionRecord,
     withAttachments: boolean
   ): Promise<SaveResult> {
-    const messages = sanitizeMessages(record.messages);
-
-    // 第一级：单会话预算，超了过期本会话最早的附件
-    const expiredInSession = planEviction(
-      collectAttachments(meta.id, messages),
-      resolveSessionAttachmentBudget()
-    );
-    let finalMessages = applyEviction(messages, expiredInSession);
-    const dropped: AttachmentRef[] = [...expiredInSession];
-
-    // 第二级：拆分附件本体；配额失败时本次附件一律不入库并全部登记过期
-    const blobs: BlobEntry[] = [];
-    if (withAttachments) {
-      for (const slot of collectImageSlots(meta.id, finalMessages)) {
-        const body = finalMessages[slot.msgIndex].images?.[slot.imgIndex];
-        if (body) blobs.push({ key: slot.key, body, bytes: dataUrlBytes(body) });
-      }
-    } else {
-      dropped.push(...collectAttachments(meta.id, finalMessages));
-      finalMessages = applyEviction(finalMessages, dropped);
-    }
-
-    // 标题：用户手改过的优先，自动派生值不得覆盖（§2.3）
     const previousMeta = await readMeta(db, meta.id);
-    const titleEdited = meta.titleEdited === true || previousMeta?.titleEdited === true;
-    const title =
-      previousMeta?.titleEdited && meta.titleEdited !== true
-        ? previousMeta.title
-        : normalizeTitle(meta.title) ?? UNTITLED_SESSION;
-    const freshMeta = refreshMeta({ ...meta, title, titleEdited }, finalMessages, Date.now());
-    const storedRecord: SessionRecord = {
-      id: meta.id,
-      messages: stripImageBodies(finalMessages),
-      expiredImages: sanitizeExpiredRefs(
-        mergeExpiredRefs(record.expiredImages ?? [], toExpiredRefs(dropped)),
-        finalMessages.length
-      ),
-    };
+    const plan = planSessionWrite({ meta, record, withAttachments, previousMeta, now: Date.now() });
+    const blobs: BlobEntry[] = plan.blobs;
 
     const tx = db.transaction([STORE_BLOBS, STORE_RECORDS, STORE_META], 'readwrite');
     const blobStore = tx.objectStore(STORE_BLOBS);
     // 覆盖写语义：先清本会话旧附件，避免删消息后留下孤儿 blob
     blobStore.delete(sessionKeyRange(meta.id));
     for (const blob of blobs) blobStore.put(blob);
-    tx.objectStore(STORE_RECORDS).put(storedRecord);
-    tx.objectStore(STORE_META).put(freshMeta);
+    tx.objectStore(STORE_RECORDS).put(plan.storedRecord);
+    tx.objectStore(STORE_META).put(plan.freshMeta);
     await transactionDone(tx);
 
     if (!persistentRequested) {
@@ -299,8 +257,8 @@ export function createIndexedDbHistoryStorage(): HistoryStorage {
 
     return {
       status: withAttachments ? 'saved' : 'saved-without-attachments',
-      expired: storedRecord.expiredImages,
-      textBytes: freshMeta.textBytes,
+      expired: plan.storedRecord.expiredImages,
+      textBytes: plan.freshMeta.textBytes,
       attachmentBytes: blobs.reduce((sum, blob) => sum + blob.bytes, 0),
     };
   }
