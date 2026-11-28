@@ -198,6 +198,27 @@ shouldRetrieve = 有效字符数 >= RAG_MIN_QUERY_CHARS
   笔记语料索引化」（§8）落地时才有意义，届时在本节补充「笔记语料 ≥ 3000 字才建索引」
   一类规则。
 
+### 5.5 编程式知识卡接入（`lib/local/rag/store.ts`，2026-11-28）
+
+面向「拥有自有知识库、想对接进本系统」的使用者提供**代码级入口**（不设 UI）：
+调用方在自己的模块里 `import { addKnowledgeCards, validateKnowledgeCard,
+listUserKnowledgeCards, removeKnowledgeCard } from '@/lib/local/rag/store'`，
+传入 `KnowledgeChunk[]`（§5.1 类型）。
+
+- **校验**：`validateKnowledgeCard(raw)` 纯函数逐字段判型（id/title/content/subject
+  非空、kind 枚举、tags 字符串数组）；不合法卡进结果的 `skipped`（附原因），
+  不抛错、不污染索引。
+- **写入**：`addKnowledgeCards(cards)` 经嵌入引擎编码后按 put 语义 upsert 进
+  `chunks` store（同 id 覆盖），并同步内存缓存；调用方需持有本地引擎租约
+  （`acquireLocalEngine`，与检索同口径），嵌入失败抛错由调用方处置。
+- **种子共存**：索引健康判定不再比较「库存数 === 种子数」（那会冲掉用户卡），
+  改为「模型版本一致且非空」；缺失种子按 id 增量补齐（upsert），用户卡不受影响；
+  换嵌入模型全量重建时，用户卡与种子卡一并重嵌（同库同向量空间，避免用户卡静默失联）。
+- **读取 / 删除**：`listUserKnowledgeCards()` 列出非种子卡；`removeKnowledgeCard(id)`
+  删除非种子卡（种子卡为只读基线，删除返回 false）。
+- **UI 不设入口**（诚实接线，AGENTS.md §8）：能力存在即可编程调用，管理界面未实现
+  就不虚标；设置页知识检索开关（§7）只控制检索行为，与卡写入互不相干。
+
 ## 6. 聊天链路接入（ragContexts 契约）
 
 本地 RAG 的第一个业务接入：**发送前在浏览器内检索，命中片段随请求体提交**，
