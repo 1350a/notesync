@@ -188,6 +188,30 @@ export interface ProviderModel {
   free?: boolean;
 }
 
+/**
+ * ProviderModel 构造器（此前 openaiCompat 与 provider/index.ts 各拼一份，
+ * 同样的 modified_at/size/digest 占位字段逐字重复）。extra 供聚合层补能力标注。
+ */
+export function makeProviderModel(
+  name: string,
+  family: string,
+  source: ModelSource,
+  extra?: { acceptsImages?: boolean; free?: boolean }
+): ProviderModel {
+  return {
+    name,
+    model: name,
+    modified_at: new Date().toISOString(),
+    size: 0,
+    digest: '',
+    details: { family },
+    provider: family as ProviderName,
+    source,
+    ...(extra?.acceptsImages !== undefined ? { acceptsImages: extra.acceptsImages } : {}),
+    ...(extra?.free !== undefined ? { free: extra.free } : {}),
+  };
+}
+
 /** 模型名来源：在线枚举 / 内置白名单 / 不可用 */
 export type ModelSource = "remote" | "fallback" | "none";
 
@@ -227,18 +251,12 @@ export interface ProviderStatus {
 /** 统一的 LLM Provider 接口 */
 export interface LLMProvider {
   readonly name: ProviderName;
-  /** 发送补全请求，返回模型输出文本 */
-  complete(options: CompleteOptions): Promise<string>;
-  /** 流式补全：逐段产出增量文本（未实现时返回 undefined，调用方降级为非流式） */
-  streamComplete?(options: CompleteOptions): AsyncGenerator<string>;
-  /** 详细补全：返回内容 + 可选思考过程；未实现时调用方降级到 complete */
+  /** 详细补全：返回内容 + 可选思考过程 + 工具调用（诊断与聊天链路的实际入口） */
   completeDetailed?(options: CompleteOptions): Promise<CompleteDetailedResult>;
-  /** 详细流式补全：逐段产出内容/思考增量；未实现时调用方降级到 streamComplete */
+  /** 详细流式补全：逐段产出内容/思考/工具增量（工具循环的实际入口） */
   streamDetailed?(options: CompleteOptions): AsyncGenerator<StreamDelta>;
   /** 展示名（错误信息与前端标注用） */
   readonly displayName: string;
-  /** 拉取可用模型列表；失败返回空数组（不抛错） */
-  listModels(): Promise<ProviderModel[]>;
   /** 模型探测：返回可请求的模型名与健康状态（不抛错，异常一律映射为状态） */
   probe(): Promise<ModelProbe>;
   /** 判断模型名是否归属本 Provider（供按模型名路由） */

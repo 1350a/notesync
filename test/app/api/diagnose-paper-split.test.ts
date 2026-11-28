@@ -13,24 +13,30 @@ const stub = vi.hoisted(() => ({
   completeDetailed: vi.fn(),
 }));
 
-vi.mock('@/lib/provider', () => ({
-  getModelList: async () => ({ models: [{ name: 'fake-vision' }], available: true, status: 'ok' }),
-  resolveProvider: () => ({
-    model: 'fake-vision',
-    provider: {
-      name: 'fake',
-      displayName: '假 Provider',
-      isAvailable: () => true,
-      acceptsImages: true,
-      modelAcceptsImages: () => stub.acceptImages.value,
-      complete: async () => '',
-      completeDetailed: stub.completeDetailed,
-      listModels: async () => [],
-      probe: async () => ({ status: 'ok', models: [] }),
-      ownsModel: () => true,
-    },
-  }),
-}));
+vi.mock('@/lib/provider', () => {
+  const provider = {
+    name: 'fake',
+    displayName: '假 Provider',
+    isAvailable: () => true,
+    acceptsImages: true,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars -- acceptsImagesFor 经此传入模型名，假 Provider 不需要它
+    modelAcceptsImages: (_model: string) => stub.acceptImages.value,
+    complete: async () => '',
+    completeDetailed: stub.completeDetailed,
+    listModels: async () => [],
+    probe: async () => ({ status: 'ok', models: [] }),
+    ownsModel: () => true,
+  };
+  return {
+    // 路由预检已收口到 resolveChatTarget/acceptsImagesFor（与 /api/chat 共用），
+    // 假 Provider 从旧入口换到新入口；getModelList/resolveProvider 保留给其他传递导入
+    getModelList: async () => ({ models: [{ name: 'fake-vision' }], available: true, status: 'ok' }),
+    resolveProvider: () => ({ model: 'fake-vision', provider }),
+    resolveChatTarget: async () => ({ ok: true as const, model: 'fake-vision', provider }),
+    acceptsImagesFor: (p: typeof provider, model: string) =>
+      p.modelAcceptsImages ? p.modelAcceptsImages(model) : p.acceptsImages !== false,
+  };
+});
 
 import { POST } from '@/app/api/diagnose-paper/route';
 

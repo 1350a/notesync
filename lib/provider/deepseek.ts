@@ -33,11 +33,6 @@ export function resolveSafetyCheck(
  */
 export const DEEPSEEK_MODELS = ["deepseek-flash", "deepseek-v4-pro"];
 
-/** 配置了 key 才认为 DeepSeek 可用 */
-export function deepseekAvailable(): boolean {
-  return Boolean(DEEPSEEK_API_KEY);
-}
-
 export class DeepSeekProvider extends OpenAICompatProvider {
   constructor() {
     super({
@@ -66,8 +61,3 @@ export class DeepSeekProvider extends OpenAICompatProvider {
 
 /** 单例导出 */
 export const deepseekProvider = new DeepSeekProvider();
-
-/** 判断模型名是否属于 DeepSeek 官方/配置模型 */
-export function isDeepSeekModel(model: string): boolean {
-  return deepseekProvider.ownsModel(model);
-}

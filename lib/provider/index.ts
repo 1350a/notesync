@@ -18,6 +18,7 @@ import type {
   ProviderModel,
   ProviderStatus,
 } from "./types";
+import { makeProviderModel } from "./types";
 
 /** 探测结果缓存时长（ms）：同一实例内复用，避免 /api/models 与 /api/chat 重复打上游 */
 const PROBE_CACHE_TTL_MS = 30_000;
@@ -41,27 +42,16 @@ export interface ModelListResult {
 
 let probeCache: { at: number; value: ModelListResult } | null = null;
 
-/** 按 provider 构造前端下拉项（与基类一致，但不依赖其实例方法） */
+/** 按 provider 构造前端下拉项（能力标注经共享构造器的 extra 传入） */
 function toProviderModel(
   provider: LLMProvider,
   name: string,
   source: ModelSource
 ): ProviderModel {
-  return {
-    name,
-    model: name,
-    modified_at: new Date().toISOString(),
-    size: 0,
-    digest: "",
-    details: { family: provider.name },
-    provider: provider.name,
-    source,
-    // 能力判定优先按模型（同 Provider 下模型能力可能不同），未实现时回落 Provider 级
-    acceptsImages: provider.modelAcceptsImages
-      ? provider.modelAcceptsImages(name)
-      : provider.acceptsImages !== false,
+  return makeProviderModel(name, provider.name, source, {
+    acceptsImages: acceptsImagesFor(provider, name),
     free: provider.isFreeModel ? provider.isFreeModel(name) || undefined : undefined,
-  };
+  });
 }
 
 /** 状态优先级：ok > degraded > unauthorized > unconfigured（用于聚合出整体状态） */
@@ -87,6 +77,67 @@ export function resolveProvider(model: string): {
     if (provider.ownsModel(target)) return { provider, model: target };
   }
   return null;
+}
+
+/**
+ * 图片能力判定（此前三条流式/列表路径各写一份逐字相同的回落逻辑，收敛于此）：
+ * 模型级判定优先（同 Provider 下模型能力可能不同，如智谱 glm-5.3 纯文本 /
+ * glm-5.3-flash 多模态），Provider 未实现按模型判定时回落 Provider 级 acceptsImages。
+ */
+export function acceptsImagesFor(provider: LLMProvider, model: string): boolean {
+  return provider.modelAcceptsImages
+    ? provider.modelAcceptsImages(model)
+    : provider.acceptsImages !== false;
+}
+
+/**
+ * 流式路由（/api/chat、/api/diagnose-paper）共用的模型预检：
+ * 请求指定模型优先，否则取可用列表首个。三种失败以判别联合返回，
+ * 错误码口径（no_model / invalid_model / unconfigured）由类型约束——
+ * 此前「Provider 配置不全」在 chat 报 unconfigured、在 paper 被并进
+ * invalid_model，前端无法用同一口径提示，故收口为单一实现。
+ */
+export type ChatTarget =
+  | { ok: true; model: string; provider: LLMProvider }
+  | { ok: false; kind: 'no_model'; message: string }
+  | { ok: false; kind: 'invalid_model'; message: string; model: string; available: string[] }
+  | { ok: false; kind: 'unconfigured'; message: string; model: string; providerName: string };
+
+export async function resolveChatTarget(requestedModel?: string): Promise<ChatTarget> {
+  const list = await getModelList();
+  const requested = requestedModel?.trim();
+  const model = requested || list.models[0]?.name;
+  if (!model) {
+    return {
+      ok: false,
+      kind: 'no_model',
+      // models 为空时 getModelList.message 必有汇总提示（配置指引），此处仅兜底
+      message: list.message ?? '未配置任何可用模型。',
+    };
+  }
+  const target = resolveProvider(model);
+  if (!target) {
+    return {
+      ok: false,
+      kind: 'invalid_model',
+      message: `模型「${model}」不属于任何已配置的 Provider。可先调用 GET /api/models 获取可用模型列表。${
+        list.message ? `（${list.message}）` : ''
+      }`,
+      model,
+      available: list.models.map((m) => m.name),
+    };
+  }
+  const { provider } = target;
+  if (!provider.isAvailable()) {
+    return {
+      ok: false,
+      kind: 'unconfigured',
+      message: `模型「${model}」对应的 Provider（${provider.displayName}）配置不完整：请检查 .env.local 中的 API_KEY / BASE_URL。`,
+      model,
+      providerName: provider.name,
+    };
+  }
+  return { ok: true, model, provider };
 }
 
 /**
