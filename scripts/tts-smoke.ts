@@ -10,7 +10,8 @@ import {
   splitSpeechSegments,
 } from '../lib/tts/segments.ts';
 import { TTS_ENGINES, defaultTtsVoice, engineHasVoice } from '../lib/tts/catalog.ts';
-import { buildMockWav, toWavBase64 } from '../lib/tts/mock.ts';
+import { buildMockWav } from '../lib/tts/mock.ts';
+import { toWavBase64 } from '../lib/tts/wav.ts';
 
 let passed = 0;
 const failures: string[] = [];

@@ -33,8 +33,3 @@ export function buildMockWav(): ArrayBuffer {
   // 数据段全零 = 静音；ArrayBuffer 默认即 0，不再写
   return buffer;
 }
-
-/** 服务端出 base64（Node Buffer；仅 route 在 node runtime 引用） */
-export function toWavBase64(bytes: Uint8Array): string {
-  return Buffer.from(bytes).toString('base64');
-}
