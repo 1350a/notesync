@@ -8,6 +8,9 @@
  * MOCK_OCR=1 时不碰上游、不校验密钥，直接返回占位文本——零 token 验证接线，
  * 与 diagnose-file-intake.md §8 的 MOCK_MODEL=1 同思路。
  */
+import { apiError, parseJsonBody, unexpectedError } from "@/lib/api/http";
+import { logAccess } from "@/lib/log/access-log";
+import { readClientId } from "@/lib/sse";
 import {
   CloudOcrError,
   CLOUD_OCR_MAX_IMAGE_BYTES,
@@ -17,18 +20,11 @@ import {
   parseImageDataUrl,
 } from "@/lib/ocr/cloud";
 
-/** 统一错误响应：code 与 doc/cloud-ocr.md §5 错误码表对齐 */
-function ocrError(status: number, code: string, message: string): Response {
-  return Response.json({ error: code, message }, { status });
-}
-
 export async function POST(request: Request) {
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return ocrError(400, "invalid_request", "请求体不是合法 JSON");
-  }
+  logAccess({ route: '/api/ocr', action: 'ocr', clientId: readClientId(request) });
+  const parsedBody = await parseJsonBody(request);
+  if (!parsedBody.ok) return parsedBody.response;
+  const body = parsedBody.body;
 
   const image =
     body && typeof body === "object" && !Array.isArray(body)
@@ -36,7 +32,7 @@ export async function POST(request: Request) {
       : undefined;
   const parsed = parseImageDataUrl(image);
   if (!parsed) {
-    return ocrError(
+    return apiError(
       400,
       "invalid_request",
       "image 必须是 data:image/(png|jpeg|jpg);base64, 前缀的 dataUrl（云端OCR仅支持 JPG/PNG）",
@@ -51,11 +47,11 @@ export async function POST(request: Request) {
   }
 
   if (!cloudOcrAvailable()) {
-    return ocrError(503, "unconfigured", "ZHIPU_API_KEY 未配置，云端 OCR 不可用");
+    return apiError(503, "unconfigured", "ZHIPU_API_KEY 未配置，云端 OCR 不可用");
   }
 
   if (decodedByteLength(parsed.base64) > CLOUD_OCR_MAX_IMAGE_BYTES) {
-    return ocrError(413, "image_too_large", "图片超过 10MB（glm-ocr 单图上限），请压缩后重试");
+    return apiError(413, "image_too_large", "图片超过 10MB（glm-ocr 单图上限），请压缩后重试");
   }
 
   try {
@@ -64,11 +60,9 @@ export async function POST(request: Request) {
   } catch (err) {
     if (err instanceof CloudOcrError) {
       const status = err.code === "parse_error" ? 500 : 502;
-      return ocrError(status, err.code, err.message);
+      return apiError(status, err.code, err.message);
     }
-    // 防御分支：库内错误都已映射，走到这里说明有未预期异常，原样摘要进日志
-    const reason = err instanceof Error ? err.message : String(err);
-    console.error(`[ocr] unexpected: ${reason}`);
-    return ocrError(500, "parse_error", "云端 OCR 发生未预期错误");
+    // 防御分支：库内错误都已映射，走到这里说明有未预期异常
+    return unexpectedError("ocr", err, "parse_error", "云端 OCR 发生未预期错误");
   }
 }
