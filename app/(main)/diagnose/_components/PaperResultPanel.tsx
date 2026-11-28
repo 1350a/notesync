@@ -4,10 +4,7 @@
  * 移动端：纵向堆叠、卡片全宽（doc/mobile-ux.md §1 桌面不动、窄屏铺满）。
  */
 import DiagnosisCard from '@/components/chat/DiagnosisCard';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import remarkMath from 'remark-math';
-import rehypeKatex from 'rehype-katex';
+import { Markdown } from '@/components/ui/markdown';
 import type { PaperViewState } from '@/lib/diagnose/types';
 
 const GROUP_LABEL: Record<string, string> = {
@@ -53,9 +50,7 @@ export default function PaperResultPanel({ view }: { view: PaperViewState }) {
         <div className="rounded-2xl border border-border bg-card p-4">
           <h3 className="mb-2 font-semibold text-foreground">整卷汇总</h3>
           <div className="markdown-body text-sm text-foreground">
-            <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]}>
-              {view.summary}
-            </ReactMarkdown>
+            <Markdown>{view.summary}</Markdown>
           </div>
         </div>
       )}

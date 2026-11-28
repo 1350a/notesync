@@ -125,7 +125,7 @@ describe('UploadPrivacyNotice 组件', () => {
 
 describe('上传入口确实挂了提醒（源码级防回退）', () => {
   it('聊天输入区：常驻组件 + 首次选文件的一次性说明', () => {
-    const source = readSource('components/chat/ChatInput.tsx');
+    const source = readSource('app/(main)/chat/_components/ChatInput.tsx');
     expect(source).toContain('UploadPrivacyNotice');
     expect(source).toContain('imagePrivacyDetail');
     expect(source).toContain('filePrivacyDetail');

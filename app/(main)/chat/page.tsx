@@ -1,22 +1,16 @@
 'use client';
 
-import AskUserPanel from '@/components/chat/AskUserPanel';
-import ChatInput from '@/components/chat/ChatInput';
-import ChatList from '@/components/chat/ChatList';
 import { useChat } from '@/hooks/useChat';
 import { useModels } from '@/hooks/useModels';
+import type { DiagnoseRequestEvent } from '@/lib/diagnose/types';
 import { getHistoryStorage } from '@/lib/history/storage';
 import { useChatStore } from '@/store/useChatStore';
 import { useSettingsStore } from '@/store/useSettingsStore';
-import type { DiagnoseRequestEvent } from '@/lib/diagnose/types';
 import { useEffect, useMemo, useRef, useState } from 'react';
-
-/** 距底 ≤ 80px 视为"在底部"，跟随新内容（doc/mobile-ux.md §3） */
-const FOLLOW_BOTTOM_THRESHOLD = 80;
-/** 距底 ≤ 16px 视为回到底部，复位用户打断状态 */
-const NEAR_BOTTOM_THRESHOLD = 16;
-/** 滚动位置较上次向上移动超过此差值即判为用户操作（滚轮/滚动条/键盘/触摸全覆盖） */
-const SCROLL_UP_EPSILON = 4;
+import AskUserPanel from './_components/AskUserPanel';
+import ChatInput from './_components/ChatInput';
+import ChatList from './_components/ChatList';
+import { useFollowScroll } from './_hooks/use-follow-scroll';
 
 export default function ChatPage() {
   const { models, providers, loading: modelsLoading, message, error, reload } = useModels();
@@ -52,36 +46,12 @@ export default function ChatPage() {
   } = useChat(selectedModel);
 
   // --- 条件式吸底（doc/mobile-ux.md §3）：用户操作优先，仅"未打断 ∧ 贴近底部"才跟随 ---
-  const scrollRef = useRef<HTMLDivElement>(null);
-  // 高频状态放 ref 避免每次 chunk 触发渲染；仅按钮可见性走 state
-  const followState = useRef({ interrupted: false, atBottom: true, lastTop: 0 });
-  const [showBackToBottom, setShowBackToBottom] = useState(false);
-
-  /** scroll 事件统一入口：维护距底/打断状态并同步按钮可见性 */
-  const syncFollowUi = () => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const state = followState.current;
-    // 方向增量法：程序吸底只向下，向上位移必是用户操作
-    if (el.scrollTop < state.lastTop - SCROLL_UP_EPSILON) state.interrupted = true;
-    state.lastTop = el.scrollTop;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    state.atBottom = distance <= FOLLOW_BOTTOM_THRESHOLD;
-    if (distance <= NEAR_BOTTOM_THRESHOLD) state.interrupted = false;
-    setShowBackToBottom(state.interrupted && distance > NEAR_BOTTOM_THRESHOLD);
-  };
+  // 滚动跟随逻辑整体收口在路由私有 hook（本目录 _hooks/），页面只留消费
+  const { scrollRef, syncFollowUi, showBackToBottom, handleBackToBottom, handleSend } =
+    useFollowScroll(sendMessage, messages, loading);
 
   const currentSessionId = useChatStore((s) => s.currentSessionId);
   const openSession = useChatStore((s) => s.openSession);
-
-  // 会话切换复位跟随态：上一会话的打断态不带入新会话，
-  // 否则重新打开会话后下一次吸底会失灵，落在顶部而不是最新消息
-  const seenSessionRef = useRef(currentSessionId);
-  useEffect(() => {
-    if (seenSessionRef.current === currentSessionId) return;
-    seenSessionRef.current = currentSessionId;
-    followState.current = { interrupted: false, atBottom: true, lastTop: 0 };
-  }, [currentSessionId]);
 
   // —— 地址栏会话定位（doc/chat-history.md §7.6）——
   // 挂载读一次 ?s=：记录存在才走打开信号链路载入；不存在（已删/他处粘贴/脏值）抹掉参数
@@ -106,10 +76,7 @@ export default function ChatPage() {
       // 重入态对齐：store 已有当前会话但地址栏无参（从其他页点开"已是当前"的会话跳回、
       // SPA 返回聊天页）——此场景 loadSession 目标即当前会话，id 不变化、永远等不到变化
       // 写入，须按 store 补齐。地址栏已有 ?s= 时不写：读取 effect 正在按参数恢复，不能抢跑
-      if (
-        currentSessionId &&
-        !new URLSearchParams(window.location.search).get('s')
-      ) {
+      if (currentSessionId && !new URLSearchParams(window.location.search).get('s')) {
         window.history.replaceState(null, '', `/chat?s=${encodeURIComponent(currentSessionId)}`);
       }
       return;
@@ -122,43 +89,6 @@ export default function ChatPage() {
       currentSessionId ? `/chat?s=${encodeURIComponent(currentSessionId)}` : '/chat'
     );
   }, [currentSessionId]);
-
-  // 跟随新内容：流式即时贴底（不用 smooth，连续动画观感发飘）
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const state = followState.current;
-    if (state.interrupted || !state.atBottom) return;
-    el.scrollTop = el.scrollHeight;
-    state.lastTop = el.scrollTop;
-  }, [messages, loading]);
-
-  const handleBackToBottom = () => {
-    const el = scrollRef.current;
-    if (!el) return;
-    followState.current.interrupted = false;
-    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    setShowBackToBottom(false);
-  };
-
-  /**
-   * 发送例外（doc/mobile-ux.md §3 表格「发送例外」）：发送即明确表示"要看新内容"，
-   * 无论当前是否被判定为打断、是否贴近底部，都无条件吸底一次并复位打断态，
-   * 否则用户上翻后按发送，新回答会从屏幕外开始流式，观感像没有响应。
-   * 吸底用 auto（与流式一致）：此处是纠偏而非导航，动画反而让人等。
-   */
-  const handleSend: typeof sendMessage = (...args) => {
-    const el = scrollRef.current;
-    if (el) {
-      const state = followState.current;
-      state.interrupted = false;
-      state.atBottom = true;
-      el.scrollTo({ top: el.scrollHeight, behavior: 'auto' });
-      state.lastTop = el.scrollTop;
-      setShowBackToBottom(false);
-    }
-    return sendMessage(...args);
-  };
 
   /** 掌握度回路（明白了/还不懂/继续）：作为带事件的诊断消息发送，按钮文案即用户气泡内容 */
   const handleDiagnoseAction = (event: DiagnoseRequestEvent, label: string) => {
@@ -190,12 +120,12 @@ export default function ChatPage() {
 
   return (
     <div className="flex flex-col h-full">
-      <div
-        ref={scrollRef}
-        onScroll={syncFollowUi}
-        className="flex-1 overflow-y-auto px-4 py-6"
-      >
+      <div ref={scrollRef} onScroll={syncFollowUi} className="flex-1 overflow-y-auto px-4 py-6">
         <ChatList
+          // key 绑会话身份：切会话/新建时整列表重挂载，消息无稳定 id（key={i}）导致
+          // 的实例复用问题（TTS 卸载清理不触发、ThinkingBlock 展开态串会话）在此收口。
+          // key 只在发送起点从 'new' 翻转为新 id（useChat 发送时上报），流式中途不变化
+          key={currentSessionId ?? 'new'}
           messages={messages}
           loading={loading}
           onDiagnoseAction={handleDiagnoseAction}
