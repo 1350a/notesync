@@ -50,6 +50,7 @@ describe('extractOfficeText（doc/file-intake.md §7）', () => {
   it('docx：mammoth 提取段落文本', async () => {
     const bytes = await buildDocx(['你好', '世界']);
     const result = await extractOfficeText(toFile(bytes, 'a.docx'), 'docx', 1000);
+    if (!result.ok) throw new Error(`应成功：${result.reason}`);
     expect(result.warning).toBeUndefined();
     expect(result.text).toContain('你好');
     expect(result.text).toContain('世界');
@@ -62,6 +63,7 @@ describe('extractOfficeText（doc/file-intake.md §7）', () => {
     zip.file('ppt/slides/slide1.xml', buildSlideXml(['第一页', '&#x4E2D;文']));
     const bytes = await zip.generateAsync({ type: 'uint8array' });
     const result = await extractOfficeText(toFile(bytes, 'a.pptx'), 'pptx', 1000);
+    if (!result.ok) throw new Error(`应成功：${result.reason}`);
     expect(result.warning).toBeUndefined();
     expect(result.text).toContain('【第 1 页】');
     expect(result.text).toContain('【第 2 页】');
@@ -71,26 +73,27 @@ describe('extractOfficeText（doc/file-intake.md §7）', () => {
     expect(result.text).toContain('第二页&测试');
   });
 
-  it('空内容降级为 warning 不抛错', async () => {
+  it('空内容降级为 ok:false 不抛错', async () => {
     const zip = new JSZip();
     zip.file('ppt/slides/slide1.xml', buildSlideXml([])); // 只有空段落
     const bytes = await zip.generateAsync({ type: 'uint8array' });
     const result = await extractOfficeText(toFile(bytes, 'empty.pptx'), 'pptx', 1000);
-    expect(result.text).toBe('');
-    expect(result.warning).toBe('未提取到文字内容');
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBe('未提取到文字内容');
   });
 
-  it('超长内容截断并留 warning', async () => {
+  it('超长内容截断并留 warning（部分成功）', async () => {
     const bytes = await buildDocx(['x'.repeat(500)]);
     const result = await extractOfficeText(toFile(bytes, 'long.docx'), 'docx', 100);
+    if (!result.ok) throw new Error('截断属部分成功，应为 ok:true');
     expect(result.text.length).toBe(100);
     expect(result.warning).toContain('已截断');
   });
 
-  it('损坏文件降级为 warning 不抛错', async () => {
+  it('损坏文件降级为 ok:false 不抛错', async () => {
     const bytes = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00]); // 半个 ZIP 头
     const result = await extractOfficeText(toFile(bytes, 'broken.docx'), 'docx', 1000);
-    expect(result.text).toBe('');
-    expect(result.warning).toContain('解析失败');
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain('解析失败');
   });
 });
