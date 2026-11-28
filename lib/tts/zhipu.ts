@@ -6,6 +6,7 @@
  */
 import { TtsError } from './errors.ts';
 import { postAudioRequest } from './upstream.ts';
+import { ZHIPU_DEFAULT_BASE_URL } from '../provider/zhipu.ts';
 
 /** 错误文案里的引擎标识 */
 export const ZHIPU_TTS_LABEL = '智谱 TTS';
@@ -16,7 +17,7 @@ export function zhipuTtsAvailable(): boolean {
 
 export async function zhipuTtsSynthesize(segment: string, voice: string): Promise<ArrayBuffer> {
   const apiKey = process.env.ZHIPU_API_KEY || '';
-  const baseUrl = process.env.ZHIPU_BASE_URL || 'https://open.bigmodel.cn/api/paas/v4';
+  const baseUrl = process.env.ZHIPU_BASE_URL || ZHIPU_DEFAULT_BASE_URL;
   // 路由层已做 unconfigured 门禁，此处兜底防直接调用（如冒烟脚本）绕过校验
   if (!apiKey) throw new TtsError('unconfigured', 'ZHIPU_API_KEY 未配置');
   return postAudioRequest({

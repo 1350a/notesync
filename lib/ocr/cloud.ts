@@ -7,6 +7,8 @@
  * 供 vitest 零依赖直测；网络函数仅 app/api/ocr/route.ts 调用。
  */
 import { extractUpstreamMessage, redactUpstreamText } from "../safety/redact.ts";
+import { ZHIPU_DEFAULT_BASE_URL } from "../provider/zhipu.ts";
+import { base64ByteLength } from "../util/base64.ts";
 
 /** 专用 OCR 模型名：layout_parsing 端点当前仅支持该模型（doc/cloud-ocr.md §2） */
 const ZHIPU_OCR_MODEL = "glm-ocr";
@@ -39,10 +41,9 @@ export function parseImageDataUrl(dataUrl: unknown): ParsedImageDataUrl | null {
   return { mime: match[1] === "png" ? "image/png" : "image/jpeg", base64: match[2] };
 }
 
-/** base64 解码后字节数（按 padding 精确化）：请求前做大小门禁，避免整图白传 */
+/** base64 解码后字节数（实现收敛到 lib/util/base64）：请求前做大小门禁，避免整图白传 */
 export function decodedByteLength(base64: string): number {
-  const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
-  return Math.floor((base64.length * 3) / 4) - padding;
+  return base64ByteLength(base64);
 }
 
 /** 转写失败错误：code 与 /api/ocr 错误码表（doc/cloud-ocr.md §5）对齐 */
@@ -88,7 +89,7 @@ export function cloudOcrAvailable(): boolean {
  */
 export async function cloudOcrRecognize(image: ParsedImageDataUrl): Promise<CloudOcrResult> {
   const apiKey = process.env.ZHIPU_API_KEY || "";
-  const baseUrl = process.env.ZHIPU_BASE_URL || "https://open.bigmodel.cn/api/paas/v4";
+  const baseUrl = process.env.ZHIPU_BASE_URL || ZHIPU_DEFAULT_BASE_URL;
   // 路由层已做 unconfigured 门禁，此处兜底防直接调用（如冒烟脚本）绕过校验
   if (!apiKey) throw new CloudOcrError("provider_error", "ZHIPU_API_KEY 未配置");
 

@@ -7,8 +7,8 @@ import { engineHasVoice, getTtsEngine, type TtsEngineId } from './catalog.ts';
 import { cleanSpeechText } from './clean.ts';
 import { deepseekTtsAvailable, deepseekTtsSynthesize } from './deepseek.ts';
 import { TtsError } from './errors.ts';
-import { toWavBase64 } from './mock.ts';
 import { MAX_SPEECH_SEGMENTS, MAX_SPEECH_TOTAL_CHARS, splitSpeechSegments } from './segments.ts';
+import { toWavBase64 } from './wav.ts';
 import { zhipuTtsAvailable, zhipuTtsSynthesize } from './zhipu.ts';
 
 export {
@@ -23,7 +23,8 @@ export type { TtsEngineId, TtsVoice, TtsEngineCatalog } from './catalog.ts';
 export { cleanSpeechText } from './clean.ts';
 export { TtsError } from './errors.ts';
 export type { TtsErrorCode } from './errors.ts';
-export { buildMockWav, toWavBase64 } from './mock.ts';
+export { buildMockWav } from './mock.ts';
+export { toWavBase64 } from './wav.ts';
 export { MAX_SPEECH_SEGMENTS, MAX_SPEECH_TOTAL_CHARS, splitSpeechSegments } from './segments.ts';
 
 /** 单段合成产物（doc/tts.md §6）：格式统一 wav，前端 <audio> 原生播放 */
